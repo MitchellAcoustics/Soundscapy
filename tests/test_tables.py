@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pandas as pd
 import pytest
 
@@ -47,6 +49,33 @@ def test_a_table_has_no_notes_or_extra_tables_by_default():
     table = _counts()
     assert table.notes == ()
     assert table.extra == {}
+
+
+@pytest.mark.parametrize(
+    ("notes", "named"),
+    [("one note", "'one note'"), (("a note", 2), "notes[1]")],
+    ids=["single-string", "non-string-note"],
+)
+def test_notes_are_a_tuple_of_strings(notes, named):
+    with pytest.raises(TypeError, match=re.escape(named)):
+        Table(
+            frame=pd.DataFrame({"n": [2]}),
+            name="counts",
+            settings=ProjectionSettings(),
+            provenance=_PROVENANCE,
+            notes=notes,
+        )
+
+
+def test_an_extra_table_must_be_a_table():
+    with pytest.raises(TypeError, match=re.escape("extra['counts']")):
+        Table(
+            frame=pd.DataFrame({"n": [2]}),
+            name="summary",
+            settings=ProjectionSettings(),
+            provenance=_PROVENANCE,
+            extra={"counts": pd.DataFrame({"n": [2]})},  # ty: ignore[invalid-argument-type]  # deliberate: a bare frame is refused
+        )
 
 
 def test_a_table_takes_only_a_pandas_frame():

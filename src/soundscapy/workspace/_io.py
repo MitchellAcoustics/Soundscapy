@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import math
 import os
+import re
 import secrets
 from collections.abc import Mapping
 from pathlib import Path
@@ -202,6 +203,10 @@ def _describe_repeats(repeated: list[tuple[str, list[int]]]) -> str:
 _SUFFIXES: Final = (".csv", ".xlsx", ".parquet")
 _SHEET_NAME_MAX: Final = 31  # Excel's limit on the length of a sheet name
 _FIXED_SHEETS: Final = ("data", "settings", "provenance")
+# The characters XML 1.0 excludes, so no workbook part can hold them: the C0 controls but
+# tab, line feed and carriage return; the surrogates; and the noncharacters U+FFFE, U+FFFF.
+_NOT_XML: Final = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+_NOT_IN_SHEET_NAME: Final = re.compile(r"[\\/?*:\[\]]")  # characters Excel refuses in a name
 
 
 def export(
@@ -227,7 +232,8 @@ def export(
 
     Only the Excel file holds a ``Table``'s ``extra`` tables. Each file is written to a
     temporary file in the same folder and then moved into place, so an export that fails
-    leaves an existing file as it was.
+    leaves an existing file as it was; a parquet export replaces the table and its sidecar
+    together or not at all.
 
     Parameters
     ----------
@@ -242,19 +248,24 @@ def export(
     Raises
     ------
     TypeError
-        If ``result`` is not a ``Table``, ``Coordinates`` or ``Survey``; or, for parquet, a
-        column holds values no saved column kind describes (see ``write_parquet``) or the
-        provenance holds a value that is not JSON.
+        If ``result`` is not a ``Table``, ``Coordinates`` or ``Survey``. For parquet and
+        Excel, also if the provenance holds a value that is not JSON. For parquet, also if
+        a column holds values no saved column kind describes (see ``write_parquet``); for
+        Excel, if a cell holds a date and time with a time zone, which Excel cannot store
+        (openpyxl raises it; remove the zone first, for example with
+        ``Series.dt.tz_convert(None)``).
     ValueError
-        For parquet, if the provenance records no operation as text or holds a non-finite
-        float.
+        For parquet and Excel, if the provenance holds a non-finite float; for parquet,
+        also if it records no operation as text.
     FileFormatError
         If the suffix is not ``.csv``, ``.xlsx`` or ``.parquet``. For Excel, also if a text
-        cell holds a control character Excel cannot store (any but tab, line feed and
-        carriage return), a cell holds an infinite number, or an ``extra`` table's name
-        cannot name a sheet: Excel allows 1 to 31 characters and compares sheet names
-        ignoring case, so the name must differ from every other sheet's. The message
-        names the cell or the sheet.
+        cell, a column name included, holds a character Excel cannot store (a control
+        character other than tab, line feed and carriage return, a lone surrogate, U+FFFE
+        or U+FFFF), a cell holds an infinite number, or an ``extra`` table's name cannot
+        name a sheet: Excel allows 1 to 31 characters, none of them a backslash, slash,
+        question mark, asterisk, colon, square bracket or a character a cell cannot store,
+        no apostrophe at either end, and compares sheet names ignoring case, so the name
+        must differ from every other sheet's. The message names the cell or the sheet.
     OutputFileExistsError
         If the file, or for parquet its ``<stem>.json``, exists and ``overwrite`` is false.
     OutputFileLockedError
@@ -283,8 +294,7 @@ def export(
         _write_xlsx(result, frame, target)
     else:
         name = result.name if isinstance(result, Table) else target.stem
-        # Entered in this order, the table is moved into place first and its sidecar second.
-        with replacing(sidecar) as sidecar_temp, replacing(target) as table_temp:
+        with replacing_pair(target, sidecar) as (table_temp, sidecar_temp):
             columns = write_parquet(frame, table_temp)
             text = sidecar_text(run_sidecar(result, frame, columns, name=name))
             sidecar_temp.write_text(text, encoding="utf-8", newline="\n")
@@ -325,19 +335,84 @@ def replacing(path: Path) -> Generator[Path, None, None]:
         If writing or moving the file raises ``PermissionError``, as replacing a file open
         in Excel does on Windows; the message names ``path``.
     """
-    temp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+    temp = _beside(path, "tmp")
     try:
-        yield temp
-        temp.replace(path)
-    except OutputFileLockedError:
-        raise  # already names its own file
+        with _locked_as(path):
+            yield temp
+            temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def replacing_pair(table: Path, sidecar: Path) -> Generator[tuple[Path, Path], None, None]:
+    """Give temporary paths beside a table and its sidecar; on success, move both into place.
+
+    Both files are replaced, or neither is. An existing table is first moved aside to a
+    backup in its folder; then the new table and the new sidecar are moved in. If either
+    move fails, the backup is put back, or the new table removed when there was none
+    before, so the old pair is left as it was. The backup is deleted once both are in
+    place, and the temporary files are removed when the block fails.
+
+    Parameters
+    ----------
+    table : pathlib.Path
+        The table file to write; an existing file is replaced.
+    sidecar : pathlib.Path
+        Its sidecar file; an existing file is replaced.
+
+    Yields
+    ------
+    tuple of pathlib.Path
+        The paths, beside ``table`` and ``sidecar`` and not existing yet, for the block to
+        write the new table and the new sidecar to.
+
+    Raises
+    ------
+    OutputFileLockedError
+        If writing or moving a file raises ``PermissionError``; the message names the
+        sidecar when moving it in failed, and the table otherwise.
+    """
+    table_temp, sidecar_temp, backup = _beside(table, "tmp"), _beside(sidecar, "tmp"), None
+    try:
+        with _locked_as(table):
+            yield table_temp, sidecar_temp
+            if table.exists():
+                backup = _beside(table, "bak")
+                table.replace(backup)
+        try:
+            with _locked_as(table):
+                table_temp.replace(table)
+            with _locked_as(sidecar):
+                sidecar_temp.replace(sidecar)
+        except BaseException:
+            if backup is None:
+                table.unlink(missing_ok=True)
+            else:
+                backup.replace(table)
+            raise
+        if backup is not None:
+            backup.unlink()
+    finally:
+        table_temp.unlink(missing_ok=True)
+        sidecar_temp.unlink(missing_ok=True)
+
+
+def _beside(path: Path, kind: str) -> Path:
+    """Return a new hidden path in ``path``'s folder for a temporary or backup copy of it."""
+    return path.with_name(f".{path.name}.{secrets.token_hex(8)}.{kind}")
+
+
+@contextlib.contextmanager
+def _locked_as(path: Path) -> Generator[None, None, None]:
+    """Raise a ``PermissionError`` in the block as ``OutputFileLockedError`` naming ``path``."""
+    try:
+        yield
     except PermissionError as err:
         msg = f"{os.fspath(path)!r} cannot be written: it is open in another program, "
         msg += "or its folder is not writable"
         hint = "close the file, for example in Excel, and try again"
         raise OutputFileLockedError(msg, hint=hint) from err
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def _write_xlsx(result: Result, frame: pd.DataFrame, target: Path) -> None:
@@ -367,6 +442,14 @@ def _check_sheet_names(names: Sequence[str]) -> None:
         prefix = f"the extra table {name!r} cannot name an Excel sheet: "
         if not 0 < len(name) <= _SHEET_NAME_MAX:
             msg = f"{prefix}Excel allows 1 to {_SHEET_NAME_MAX} characters, and it has {len(name)}"
+            raise FileFormatError(msg)
+        forbidden = _NOT_IN_SHEET_NAME.search(name) or _NOT_XML.search(name)
+        if forbidden is not None:
+            msg = f"{prefix}it holds {_char_name(forbidden.group())}, which Excel does not allow "
+            msg += "in a sheet name"
+            raise FileFormatError(msg)
+        if name.startswith("'") or name.endswith("'"):
+            msg = f"{prefix}Excel does not allow a sheet name to start or end with an apostrophe"
             raise FileFormatError(msg)
         # Excel compares sheet names ignoring case; openpyxl would rename a repeat silently.
         clash = taken.get(name.casefold())
@@ -417,8 +500,6 @@ def _provenance_rows(provenance: Mapping[str, Any]) -> Iterator[list[object]]:
 
 def _add_sheet(book: Workbook, title: str, rows: Iterable[Sequence[object]]) -> None:
     """Add a sheet of rows, the first being the header; text cells are stored as text."""
-    from openpyxl.utils.exceptions import IllegalCharacterError
-
     sheet = book.create_sheet(title)
     header: Sequence[object] = ()
     for row, values in enumerate(rows, start=1):
@@ -429,15 +510,22 @@ def _add_sheet(book: Workbook, title: str, rows: Iterable[Sequence[object]]) -> 
                 where = _cell_name(title, header, row, column)
                 msg = f"{where} holds {value!r}; Excel cannot store an infinite number"
                 raise FileFormatError(msg)
-            cell = sheet.cell(row=row, column=column)
-            try:
-                cell.value = value
-            except IllegalCharacterError as err:
+            # openpyxl refuses only some of these, and writes the rest into a file that
+            # cannot be opened.
+            forbidden = _NOT_XML.search(value) if isinstance(value, str) else None
+            if forbidden is not None:
                 where = _cell_name(title, header, row, column)
-                msg = f"{where} holds a control character, which Excel cannot store"
-                raise FileFormatError(msg, hint="remove it from the text first") from err
+                msg = f"{where} holds {_char_name(forbidden.group())}, which Excel cannot store"
+                raise FileFormatError(msg, hint="remove it from the text first")
+            cell = sheet.cell(row=row, column=column)
+            cell.value = value
             if isinstance(value, str):
                 cell.data_type = "s"  # text, never a formula ("=1+1") or an error ("#N/A")
+
+
+def _char_name(char: str) -> str:
+    """Name a character for a message: itself if printable, else its code point (``U+FFFF``)."""
+    return f"the character {char!r}" if char.isprintable() else f"the character U+{ord(char):04X}"
 
 
 def _cell_name(title: str, header: Sequence[object], row: int, column: int) -> str:

@@ -133,15 +133,39 @@ def test_xlsx_writes_the_data_extra_settings_and_provenance_sheets(tmp_path):
     ("table", "named"),
     [
         (_table(pd.DataFrame({"text": ["ok", "bell\x07"]})), "cell A3 of sheet 'data'"),
+        (_table(pd.DataFrame({"text": ["ok", "x\uffff"]})), "cell A3 of sheet 'data'"),
+        # An object column: pandas 3's default text dtype refuses a lone surrogate itself.
+        (
+            _table(pd.DataFrame({"text": pd.Series(["ok", "x\ud800"], dtype=object)})),
+            "cell A3 of sheet 'data'",
+        ),
+        (_table(pd.DataFrame({"x\uffff": [1.0]})), "cell A1 of sheet 'data'"),
         (_table(pd.DataFrame({"a": [1.0], "b": [np.inf]})), "cell B2 of sheet 'data'"),
         (_table(extra={"x" * 40: _table(name="long")}), repr("x" * 40)),
         (_table(extra={"Settings": _table(name="clash")}), repr("Settings")),
     ],
-    ids=["control-character", "infinity", "long-sheet-name", "repeated-sheet-name"],
+    ids=[
+        "control-character",
+        "noncharacter",
+        "lone-surrogate",
+        "noncharacter-in-header",
+        "infinity",
+        "long-sheet-name",
+        "repeated-sheet-name",
+    ],
 )
 def test_xlsx_refuses_what_excel_cannot_store(tmp_path, table, named):
     with pytest.raises(FileFormatError, match=re.escape(named)):
         export(table, tmp_path / "x.xlsx")
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "name", ["a/b", "a\\b", "a?b", "a*b", "a:b", "a[b", "a]b", "'a", "a'", "a\x07", "a\uffff"]
+)
+def test_xlsx_refuses_a_sheet_name_excel_forbids(tmp_path, name):
+    with pytest.raises(FileFormatError, match=re.escape(repr(name))):
+        export(_table(extra={name: _table(name="extra")}), tmp_path / "x.xlsx")
     assert list(tmp_path.iterdir()) == []
 
 
@@ -244,9 +268,34 @@ def test_a_locked_target_is_left_as_it_was(tmp_path, monkeypatch, name):
         raise PermissionError(13, "Permission denied", os.fspath(destination))
 
     monkeypatch.setattr(os, "replace", locked)
+    # Other values, so a replaced file would not compare equal to the old one.
+    other = _table(pd.DataFrame({"text": ["new"], "value": [9.5]}), name="other")
     with pytest.raises(OutputFileLockedError, match=re.escape(repr(str(target)))) as err:
-        export(_table(name="other"), target, overwrite=True)
+        export(other, target, overwrite=True)
     assert "Excel" in err.value.hint
+    assert _contents(tmp_path) == before
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["old-pair", "nothing-before"])
+def test_a_locked_sidecar_leaves_the_parquet_and_sidecar_as_they_were(
+    tmp_path, monkeypatch, existing
+):
+    target = tmp_path / "x.parquet"
+    if existing:
+        export(_table(), target)
+    before = _contents(tmp_path)
+    replace = os.replace
+
+    def sidecar_locked(source, destination):
+        if os.fspath(destination).endswith(".json"):
+            raise PermissionError(13, "Permission denied", os.fspath(destination))
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", sidecar_locked)
+    other = _table(pd.DataFrame({"text": ["new"], "value": [9.5]}), name="other")
+    with pytest.raises(OutputFileLockedError, match=re.escape(repr(str(tmp_path / "x.json")))):
+        export(other, target, overwrite=True)
+    # Byte for byte, and no temporary or backup file is left behind.
     assert _contents(tmp_path) == before
 
 

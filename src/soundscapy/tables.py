@@ -43,7 +43,9 @@ class Table:
     ------
     TypeError
         If ``frame`` is not a pandas ``DataFrame``; a polars or Arrow table gets a message
-        naming ``.to_pandas()``.
+        naming ``.to_pandas()``. Also if ``notes`` is a single string or holds a value that
+        is not a string, or a value of ``extra`` is not a ``Table``; the message names the
+        note or the key.
     ColumnCollisionError
         If two columns of ``frame`` share a name.
     """
@@ -56,8 +58,23 @@ class Table:
     extra: dict[str, Table] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        """Copy the frame, the provenance and the mapping of extra tables."""
+        """Check the notes and extra tables; copy the frame, provenance and extra mapping."""
         object.__setattr__(self, "frame", require_frame(self.frame).copy(deep=True))
         object.__setattr__(self, "provenance", copy.deepcopy(self.provenance))
-        object.__setattr__(self, "notes", tuple(self.notes))
-        object.__setattr__(self, "extra", dict(self.extra))
+        if isinstance(self.notes, str):
+            # tuple() would split a lone string into one note per character.
+            msg = f"notes must be a tuple of strings, not the single string {self.notes!r}; "
+            msg += f"pass ({self.notes!r},)"
+            raise TypeError(msg)
+        notes = tuple(self.notes)
+        for i, note in enumerate(notes):
+            if not isinstance(note, str):
+                msg = f"notes[{i}] is {type(note).__name__}, not a string: {note!r}"
+                raise TypeError(msg)
+        object.__setattr__(self, "notes", notes)
+        extra = dict(self.extra)
+        for key, table in extra.items():
+            if not isinstance(table, Table):
+                msg = f"extra[{key!r}] is {type(table).__name__}, not a Table"
+                raise TypeError(msg)
+        object.__setattr__(self, "extra", extra)
