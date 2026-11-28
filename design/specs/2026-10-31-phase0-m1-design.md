@@ -1419,9 +1419,11 @@ survey read by `add_dataset` or `open_dataset`, what it carries from its project
 project's registered circumplexes and angle sets. `project` applies it exactly as
 `workspace.run` does (§6.3.4 rank 3; angle sets resolve from `angle_sets=`, then the registered
 ones, then the shipped ones). A survey read outside a project carries `None`. Instruments travel
-as this value, passed down explicitly, never through a module-level registry, and the value
-holds only the project folder and each registered file's hash, so a survey carrying it can be
-pickled and deep-copied.
+inside this value, passed down explicitly, never through a module-level registry; that part
+holds only the project folder and each registered file's hash, and each registered file is
+read and hash-checked when a lookup reaches it, so a survey carrying the context can be
+pickled and deep-copied. The settings part is a snapshot: an edit to `settings.toml` after the
+survey was read takes effect on the next `open_dataset` or `run`.
 
 #### 6.5.1 Location and session tables (FR-1.4)
 
