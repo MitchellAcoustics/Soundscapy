@@ -1,4 +1,4 @@
-"""A second instrument through the public path: read_survey, project and plot.scatter.
+"""A second instrument through a project: register_circumplex, add_dataset, project, plot.scatter.
 
 The synthetic indoor circumplex under ``tests/fixtures/indoor/`` has six attributes at 60
 degree steps, axes ``Comfort`` and ``Content`` and a 1..7 scale, so it differs from the
@@ -47,7 +47,7 @@ def test_fixture_file_validates_as_a_circumplex():
     assert read_circumplex(INDOOR / "circumplex.toml") == c
 
 
-def test_read_survey_codes_six_attributes_on_1_to_7(indoor_project):
+def test_add_dataset_codes_six_attributes_on_1_to_7(indoor_project):
     survey = indoor_project.survey
     scores = survey.scores["attributes"]
     assert scores.shape == (12, 6)
