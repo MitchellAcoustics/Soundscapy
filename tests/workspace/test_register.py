@@ -238,6 +238,22 @@ def test_a_label_equal_to_a_registered_one_after_case_folding_is_refused(root, t
     assert project_files(root) == before
 
 
+def test_a_version_equal_to_a_registered_one_after_case_folding_is_refused(root, tmp_path):
+    # Same name spelling, versions differing only in case: on macOS and Windows both would
+    # be the one file angle_sets/synthetic-tiers/1a.toml, the second overwriting the first.
+    (first_folder := tmp_path / "first").mkdir()
+    (second_folder := tmp_path / "second").mkdir()
+    first = _relabelled(SYNTHETIC_FILE, first_folder, "synthetic-tiers", "1a")
+    register_angle_set(root, first)
+    second = _relabelled(SYNTHETIC_FILE, second_folder, "synthetic-tiers", "1A")
+    before = project_files(root)
+    with pytest.raises(ProjectEntryExistsError, match=re.escape("'synthetic-tiers@1a'")) as err:
+        register_angle_set(root, second)
+    assert hash_file(first) in str(err.value)
+    assert hash_file(second) in str(err.value)
+    assert project_files(root) == before
+
+
 def test_a_name_registered_in_another_spelling_is_refused_in_a_new_version(root, tmp_path):
     # Both versions would share the folder angle_sets/synthetic-tiers on macOS and Windows.
     register_angle_set(root, SYNTHETIC_FILE)
