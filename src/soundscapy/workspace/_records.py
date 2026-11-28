@@ -1,10 +1,11 @@
-"""The records the workspace writes: a project's file and manifest, and a table's sidecar.
+"""The records the workspace writes: a project's file and manifest, dataset records, sidecars.
 
 A project folder is recognised by its project file (``ProjectFile``), and what it holds is
-listed by its manifest (``Manifest``). A saved result is one table (``result_frame``) and one
-sidecar (``RunSidecar``). The sidecar is the authoritative record: it holds the settings,
-provenance and notes, each column's kind, the frame's hash and, for coordinates, everything
-else ``Coordinates`` needs to be rebuilt.
+listed by its manifest (``Manifest``). Each dataset keeps a record (``DatasetRecord``) of how
+its raw file is read and the hashes of its frozen files. A saved result is one table
+(``result_frame``) and one sidecar (``RunSidecar``). The sidecar is the authoritative record:
+it holds the settings, provenance and notes, each column's kind, the frame's hash and, for
+coordinates, everything else ``Coordinates`` needs to be rebuilt.
 """
 
 from __future__ import annotations
@@ -12,14 +13,14 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
 
-from pydantic import JsonValue, StrictStr
+from pydantic import Field, JsonValue, StrictInt, StrictStr
 
 from soundscapy._frames import ColumnKind, frame_hash, new_frame
 from soundscapy._model import COL_RESPONSE_ID, FrozenModel, axis_column, dump_json
 from soundscapy.distribution.coordinates import Coordinates, OriginSegment
 from soundscapy.instrument import Circumplex
 from soundscapy.provenance import canonical_json
-from soundscapy.survey.read import Survey
+from soundscapy.survey.read import ReadOptions, Survey
 from soundscapy.tables import Table
 
 if TYPE_CHECKING:
@@ -32,8 +33,10 @@ if TYPE_CHECKING:
 __all__ = [
     "PROJECT_FORMAT",
     "SIDECAR_FORMAT",
+    "ContextTableRecord",
     "CoordinatesRecord",
     "DatasetEntry",
+    "DatasetRecord",
     "Manifest",
     "ProjectFile",
     "RegisteredFile",
@@ -92,6 +95,49 @@ class DatasetEntry(FrozenModel):
 
     raw_hash: StrictStr
     context: dict[StrictStr, StrictStr]
+
+
+class ContextTableRecord(FrozenModel):
+    """A context table as its dataset's record lists it.
+
+    Attributes
+    ----------
+    suffix : {".csv", ".tsv"}
+        The suffix of the stored file, ``context/<level><suffix>``, which tells its delimiter.
+    hash : str
+        The ``h1`` hash of the file's bytes.
+    """
+
+    suffix: Literal[".csv", ".tsv"]
+    hash: StrictStr
+
+
+class DatasetRecord(FrozenModel):
+    """A dataset's record, ``datasets/<name>/dataset.toml``: how its raw file is read.
+
+    Only the workspace writes it. Opening the dataset reads the raw file again with these
+    options, after checking it against the recorded hash; a context table is checked
+    against its hash whenever it is handed out.
+
+    Attributes
+    ----------
+    source : str
+        The name of the file the raw data was copied from, which the raw file keeps.
+    raw_hash : str
+        The ``h1`` hash of the raw file's bytes.
+    read_options : ReadOptions
+        The options the raw file is read with, ``format`` and ``delimiter`` resolved.
+    n_rows : int
+        The number of responses read when the dataset was added, blank rows excluded.
+    context : dict of str to ContextTableRecord
+        Each context table's level, such as ``"location"``, mapped to its record.
+    """
+
+    source: StrictStr
+    raw_hash: StrictStr
+    read_options: ReadOptions
+    n_rows: StrictInt = Field(ge=0)
+    context: dict[StrictStr, ContextTableRecord]
 
 
 class RunEntry(FrozenModel):

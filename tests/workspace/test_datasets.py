@@ -1,0 +1,283 @@
+"""Datasets in a project: ``add_dataset`` copies a survey in, ``open_dataset`` reads it back."""
+
+from __future__ import annotations
+
+import re
+import tomllib
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from soundscapy.datasets import isd
+from soundscapy.errors import (
+    DataIntegrityError,
+    DataReferenceError,
+    MappingError,
+    ProjectEntryExistsError,
+    ProjectFormatError,
+    RunExistsError,
+    ScaleViolationError,
+)
+from soundscapy.provenance import hash_file, hash_json
+from soundscapy.survey.mapping import SurveyMapping, read_mapping, write_mapping
+from soundscapy.survey.read import ReadOptions, read_survey
+from soundscapy.workspace import (
+    _project,
+    add_dataset,
+    init_project,
+    open_dataset,
+    read_run,
+    save_run,
+    save_settings,
+)
+from soundscapy.workspace._records import DatasetEntry
+from soundscapy.workspace._store import read_project
+from tests._helpers import COMPLETE, COMPLETE_B, LABELS, project_files, raw_mapping, write_csv
+
+ISD_DIR = Path(isd.__file__).parent.parent / "_data" / "datasets" / "isd"
+SUBSET_CSV = ISD_DIR / "subset-v1.0.csv"
+ISD_MAPPING = ISD_DIR / "isd_mapping.toml"
+
+HEADER = "id,LocationID,note," + ",".join(LABELS)
+ROWS = (f"r1,A,first,{COMPLETE}", f"r2,B,second,{COMPLETE_B}", f"r3,A,third,{COMPLETE}")
+# r1's calm item is 7, outside the 1 to 5 scale.
+VIOLATING = (f"r1,A,first,{COMPLETE[:-1]}7", f"r2,B,second,{COMPLETE_B}")
+
+
+def _mapping() -> SurveyMapping:
+    raw = raw_mapping({"response": "id", "location": "LocationID"})
+    return SurveyMapping.model_validate({**raw, "carry": ["note"]})
+
+
+@pytest.fixture
+def root(tmp_path) -> Path:
+    return init_project(tmp_path / "study")
+
+
+@pytest.fixture
+def small(tmp_path) -> Path:
+    return write_csv(tmp_path, HEADER, *ROWS, name="small.csv")
+
+
+def _status(survey) -> dict[str, list]:
+    return {name: values.tolist() for name, values in survey.status.label_arrays().items()}
+
+
+def _profile_id(provenance) -> str:
+    return provenance["profile"]["id"]
+
+
+# --- Adding and opening --------------------------------------------------------------------------
+
+
+def test_add_dataset_returns_the_survey_and_stores_its_files(root):
+    expected = read_survey(SUBSET_CSV, ISD_MAPPING)
+    survey = add_dataset(root, "isd", SUBSET_CSV, ISD_MAPPING)
+    assert survey.n() == expected.n() == 1552
+    assert survey.response_id.tolist() == expected.response_id.tolist()
+    assert _status(survey) == _status(expected)
+    assert survey.source == expected.source
+    folder = root / "datasets" / "isd"
+    assert (folder / "raw" / "subset-v1.0.csv").read_bytes() == SUBSET_CSV.read_bytes()
+    assert read_mapping(folder / "mapping.toml") == read_mapping(ISD_MAPPING)
+    assert tomllib.loads((folder / "dataset.toml").read_text(encoding="utf-8")) == {
+        "source": "subset-v1.0.csv",
+        "raw_hash": hash_file(SUBSET_CSV),
+        "read_options": {"format": "csv", "encoding": "utf-8-sig", "delimiter": ","},
+        "n_rows": 1552,
+        "context": {},
+    }
+    manifest = read_project(root)[1]
+    assert manifest.datasets == {"isd": DatasetEntry(raw_hash=hash_file(SUBSET_CSV), context={})}
+    assert list(manifest.runs) == ["isd-status"]
+    status = read_run(root, "isd-status").frame
+    assert status["ssp_response_id"].tolist() == expected.response_id.tolist()
+    assert status["ssp_included"].tolist() == expected.status.included.tolist()
+    assert status["ssp_reasons"].tolist() == _status(expected)["ssp_reasons"]
+
+
+def test_open_dataset_reads_back_the_survey_add_dataset_returned(root):
+    added = add_dataset(root, "isd", SUBSET_CSV, ISD_MAPPING)
+    # Names equal after case-folding are the same name.
+    opened = open_dataset(root, "ISD")
+    for key in ("input_hash", "mapping_hash", "settings_hash", "profile", "read"):
+        assert opened.provenance[key] == added.provenance[key], key
+    assert opened.source == added.source
+    assert opened.response_id.tolist() == added.response_id.tolist()
+    assert _status(opened) == _status(added)
+    np.testing.assert_array_equal(opened.scores["attributes"], added.scores["attributes"])
+
+
+def test_open_dataset_rereads_with_the_read_options_of_the_add(root, tmp_path):
+    # A .txt suffix tells no format, so only the recorded options can read the copy again.
+    source = tmp_path / "export.txt"
+    lines = [HEADER.replace(",", ";"), *(row.replace(",", ";") for row in ROWS)]
+    source.write_bytes(("\n".join(lines).replace("first", "café") + "\n").encode("cp1252"))
+    options = {"format": "csv", "encoding": "cp1252", "delimiter": ";"}
+    add_dataset(root, "small", source, _mapping(), read_options=options)
+    opened = open_dataset(root, "small")
+    assert opened.source.read_options == ReadOptions(**options)
+    assert opened.response_id.tolist() == ["r1", "r2", "r3"]
+    assert opened.data["note"].tolist() == ["café", "second", "third"]
+
+
+def test_a_survey_from_a_project_carries_the_settings_file_it_was_read_under(root, small):
+    added = add_dataset(root, "small", small, _mapping())
+    save_settings(root / "settings.toml", extends="iso-12913-3-2019", overrides={})
+    opened = open_dataset(root, "small")
+    assert added.project_context is not None
+    assert opened.project_context is not None
+    assert added.project_context.settings == ("sal-2026@1", {})
+    assert opened.project_context.settings == ("iso-12913-3-2019@1", {})
+    assert _profile_id(added.provenance) == "sal-2026"
+    assert _profile_id(opened.provenance) == "iso-12913-3-2019"
+
+
+def test_the_import_section_of_settings_toml_applies_when_adding(root, tmp_path):
+    source = write_csv(tmp_path, HEADER, *VIOLATING)
+    overrides = {"import.on_scale_violation": "exclude"}
+    save_settings(root / "settings.toml", extends="sal-2026", overrides=overrides)
+    survey = add_dataset(root, "small", source, _mapping())
+    assert survey.settings.on_scale_violation == "exclude"
+    assert survey.provenance["overrides"] == overrides
+    # The violating cell is made missing, so r1's attributes are incomplete too.
+    assert _status(survey)["ssp_reasons"] == ["scale_violation;incomplete_attributes", ""]
+
+
+def test_an_edited_mapping_takes_effect_on_reopen(root, small):
+    added = add_dataset(root, "small", small, _mapping())
+    path = root / "datasets" / "small" / "mapping.toml"
+    edited = read_mapping(path).model_copy(update={"carry": ()})
+    write_mapping(edited, path)
+    opened = open_dataset(root, "small")
+    assert added.mapping.carry == ("note",)
+    assert opened.mapping.carry == ()
+    assert opened.provenance["mapping_hash"] == hash_json(edited)
+    assert opened.provenance["mapping_hash"] != added.provenance["mapping_hash"]
+
+
+# --- Refused adds leave the project as it was ----------------------------------------------------
+
+
+def test_a_mapping_that_fails_validation_writes_nothing(root, small, tmp_path):
+    # No [groups] table: the mapping maps no attribute items.
+    mapping = tmp_path / "mapping.toml"
+    mapping.write_text(
+        'schema = "soundscapy.mapping"\nschema_version = 1\n\n[ids]\nresponse = "id"\n',
+        encoding="utf-8",
+    )
+    before = project_files(root)
+    with pytest.raises(MappingError, match="groups"):
+        add_dataset(root, "small", small, mapping)
+    assert project_files(root) == before
+
+
+def test_a_scale_violation_writes_nothing_and_its_hint_names_settings_toml(root, tmp_path):
+    source = write_csv(tmp_path, HEADER, *VIOLATING)
+    with pytest.raises(ScaleViolationError) as outside:
+        read_survey(source, _mapping())
+    before = project_files(root)
+    with pytest.raises(ScaleViolationError) as err:
+        add_dataset(root, "small", source, _mapping())
+    assert str(err.value) == str(outside.value)
+    hint = err.value.hint
+    assert "settings.toml" in hint
+    assert "[import]" in hint
+    assert "on_scale_violation" in hint
+    assert "every dataset in the project" in hint
+    assert "pass on_scale_violation" not in hint
+    assert project_files(root) == before
+
+
+def test_a_scale_violation_on_open_names_settings_toml(root, tmp_path):
+    source = write_csv(tmp_path, HEADER, *VIOLATING)
+    overrides = {"import.on_scale_violation": "exclude"}
+    save_settings(root / "settings.toml", extends="sal-2026", overrides=overrides)
+    add_dataset(root, "small", source, _mapping())
+    save_settings(root / "settings.toml", extends="sal-2026", overrides={})
+    with pytest.raises(ScaleViolationError) as err:
+        open_dataset(root, "small")
+    assert "settings.toml" in err.value.hint
+    assert "[import]" in err.value.hint
+
+
+@pytest.mark.parametrize("again", ["small", "SMALL"])
+def test_a_dataset_name_already_in_the_project_is_refused(root, small, again):
+    add_dataset(root, "small", small, _mapping())
+    before = project_files(root)
+    with pytest.raises(ProjectEntryExistsError, match=re.escape("'small'")):
+        add_dataset(root, again, small, _mapping())
+    assert project_files(root) == before
+
+
+def test_a_dataset_name_breaking_the_name_rule_is_refused(root, small):
+    before = project_files(root)
+    with pytest.raises(ProjectFormatError, match=re.escape("'my survey'")):
+        add_dataset(root, "my survey", small, _mapping())
+    assert project_files(root) == before
+
+
+def test_a_run_holding_the_status_run_name_is_not_replaced(root, small):
+    save_run(root, "small-status", read_survey(small, _mapping()))
+    before = project_files(root)
+    with pytest.raises(RunExistsError, match=re.escape("'small-status'")):
+        add_dataset(root, "small", small, _mapping())
+    assert project_files(root) == before
+
+
+def test_a_frame_source_is_refused(root):
+    frame = pd.DataFrame({"id": ["r1"]})
+    with pytest.raises(TypeError, match="path"):
+        add_dataset(root, "small", frame, _mapping())  # ty: ignore[invalid-argument-type]  # deliberate: a frame is refused
+
+
+def test_a_mapping_that_is_neither_a_mapping_nor_a_path_is_refused(root, small):
+    with pytest.raises(TypeError, match="SurveyMapping or a path"):
+        add_dataset(root, "small", small, {"ids": {"response": "id"}})  # ty: ignore[invalid-argument-type]  # deliberate: a dict is refused
+
+
+def test_a_source_changed_while_being_added_is_refused(root, small, monkeypatch):
+    read = _project._read_survey  # noqa: SLF001  # the read the change must follow
+
+    def read_then_edit(*args, **kwargs):
+        survey = read(*args, **kwargs)
+        with small.open("ab") as handle:
+            handle.write(b"\n")
+        return survey
+
+    monkeypatch.setattr(_project, "_read_survey", read_then_edit)
+    before = project_files(root)
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(small)))):
+        add_dataset(root, "small", small, _mapping())
+    assert project_files(root) == before
+
+
+# --- Opening checks ------------------------------------------------------------------------------
+
+
+def test_open_dataset_of_an_unknown_name_lists_the_datasets(root, small):
+    add_dataset(root, "small", small, _mapping())
+    with pytest.raises(DataReferenceError, match=re.escape("['small']")):
+        open_dataset(root, "other")
+
+
+def test_a_dataset_record_that_is_not_one_is_refused(root, small):
+    add_dataset(root, "small", small, _mapping())
+    record = root / "datasets" / "small" / "dataset.toml"
+    record.write_text('source = "small.csv"\n', encoding="utf-8")
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(record)))):
+        open_dataset(root, "small")
+
+
+def test_a_changed_raw_file_is_refused(root, small):
+    add_dataset(root, "small", small, _mapping())
+    raw = root / "datasets" / "small" / "raw" / "small.csv"
+    # A blank line still reads, so only the hash check can catch it.
+    with raw.open("ab") as handle:
+        handle.write(b"\n")
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(raw)))) as err:
+        open_dataset(root, "small")
+    assert hash_file(raw) in str(err.value)
+    assert hash_file(small) in str(err.value)

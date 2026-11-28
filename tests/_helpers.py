@@ -110,6 +110,20 @@ def write_text(tmp_path: Path, text: str, name: str = "settings.toml") -> Path:
     return path
 
 
+def project_files(root: Path) -> dict[str, bytes | None]:
+    """Every file's bytes, and every folder as ``None``, of a project outside its staging folder.
+
+    Two snapshots compare equal only if no file or folder was added, removed or changed, so
+    a test can show that a refused change left the project as it was.
+    """
+    out: dict[str, bytes | None] = {}
+    for path in sorted(root.rglob("*")):
+        relpath = path.relative_to(root).as_posix()
+        if relpath.split("/")[0] != ".staging":
+            out[relpath] = path.read_bytes() if path.is_file() else None
+    return out
+
+
 def projection_settings(coords: Coordinates) -> ProjectionSettings:
     """The settings a projection recorded, narrowed to ``ProjectionSettings``."""
     assert isinstance(coords.settings, ProjectionSettings)

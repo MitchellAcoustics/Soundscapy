@@ -28,7 +28,7 @@ import shutil
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Final
 
-from soundscapy._model import M, dump_json, parse_toml, validate
+from soundscapy._model import M, dump_json, from_toml, parse_toml, validate
 from soundscapy.errors import DataIntegrityError, OutputFileLockedError, ProjectFormatError
 from soundscapy.provenance import hash_bytes
 from soundscapy.workspace._io import replacing
@@ -43,6 +43,7 @@ __all__ = [
     "read_checked",
     "read_json",
     "read_project",
+    "read_toml",
     "transaction",
     "write_manifest",
     "write_text",
@@ -136,6 +137,32 @@ def read_json(path: Path, model: type[M], *, what: str) -> M:
         msg = f"{what} is not valid JSON: {err}"
         raise ProjectFormatError(msg) from err
     return validate(model, data, error=ProjectFormatError, context=what)
+
+
+def read_toml(path: Path, model: type[M], *, what: str) -> M:
+    """Read a TOML file the workspace wrote, such as a dataset's record, into its model.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        The file, which must exist.
+    model : type[FrozenModel]
+        The model its contents validate into.
+    what : str
+        What the file is, naming it, such as ``"record '/study/datasets/isd/dataset.toml'"``;
+        it starts the message.
+
+    Returns
+    -------
+    FrozenModel
+        An instance of ``model``.
+
+    Raises
+    ------
+    ProjectFormatError
+        If the file is not UTF-8 text, not valid TOML, or not a valid ``model``.
+    """
+    return from_toml(model, _text(path, what), error=ProjectFormatError, context=what)
 
 
 def _text(path: Path, what: str) -> str:

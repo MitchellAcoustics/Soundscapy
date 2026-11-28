@@ -36,8 +36,10 @@ from soundscapy.survey.mapping import (
 from soundscapy.survey.quality import QualitySettings
 from soundscapy.survey.read import ImportSettings, ReadOptions, SourceRef
 from soundscapy.workspace._records import (
+    ContextTableRecord,
     CoordinatesRecord,
     DatasetEntry,
+    DatasetRecord,
     Manifest,
     ProjectFile,
     RegisteredFile,
@@ -236,6 +238,17 @@ MODELS: list[FrozenModel] = [
     ),
     ProjectFile(format=1, created_utc="2026-11-28T09:30:00Z", soundscapy_version="0.9.0.dev1"),
     DatasetEntry(raw_hash="h1-sha256:" + "f" * 64, context={"location": "h1-sha256:" + "0" * 64}),
+    ContextTableRecord(suffix=".tsv", hash="h1-sha256:" + "c" * 64),
+    DatasetRecord(
+        source="Ünïcode export.txt",
+        raw_hash="h1-sha256:" + "d" * 64,
+        read_options=ReadOptions(format="csv", encoding="cp1252", delimiter=";"),
+        n_rows=1552,
+        context={
+            "location": ContextTableRecord(suffix=".csv", hash="h1-sha256:" + "e" * 64),
+            "session": ContextTableRecord(suffix=".tsv", hash="h1-sha256:" + "f" * 64),
+        },
+    ),
     RunEntry(frame_hash="h1-sha256:" + "1" * 64),
     RegisteredFile(name="indoor-test", version="1", hash="h1-sha256:" + "2" * 64),
     Manifest(

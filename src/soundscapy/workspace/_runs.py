@@ -42,8 +42,9 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from soundscapy.survey.read import Survey
+    from soundscapy.workspace._store import Transaction
 
-__all__ = ["export_run", "read_coordinates", "read_run", "save_run"]
+__all__ = ["export_run", "read_coordinates", "read_run", "save_run", "stage_run"]
 
 # The settings model of each operation whose result a run can hold, by the name its
 # provenance records: a sidecar's settings validate back into it.
@@ -130,24 +131,50 @@ def save_run(
             msg += f", which is the same name as {name!r}"
         raise RunExistsError(msg, hint="pass overwrite=True to replace it")
     run = name if existing is None else existing
+    runs = dict(manifest.runs)
+    with transaction(root) as txn:
+        runs[run] = stage_run(txn, run, result)
+        txn.commit(manifest.model_copy(update={"runs": runs}))
+
+
+def stage_run(txn: Transaction, run: str, result: Table | Coordinates | Survey) -> RunEntry:
+    """Write a run's folder into a change to a project, as ``save_run`` saves it.
+
+    Parameters
+    ----------
+    txn : Transaction
+        The change; committing it puts the folder at ``runs/<run>/``, replacing any there.
+    run : str
+        The run's name, already checked against the name rule and the runs the project
+        holds.
+    result : Table, Coordinates or Survey
+        The result to save.
+
+    Returns
+    -------
+    RunEntry
+        The run's manifest entry, for the manifest the change commits.
+
+    Raises
+    ------
+    TypeError, ValueError, DataReferenceError
+        As ``save_run`` raises them for ``result``.
+    """
     kind = result_kind(result)
     frame = result_frame(result)
     if isinstance(result, Coordinates):
         _check_labels(result)
-    runs = dict(manifest.runs)
-    with transaction(root) as txn:
-        folder = txn.stage_folder(run_dir(run))
-        sidecar = write_table(
-            result,
-            frame,
-            folder / run_file(run, kind, ".parquet").name,
-            folder / run_file(run, kind, ".json").name,
-            name=result.name if isinstance(result, Table) else run,
-        )
-        _settings_model(sidecar.operation)
-        write_csv(frame, folder / run_file(run, kind, ".csv").name)
-        runs[run] = RunEntry(frame_hash=sidecar.frame_hash)
-        txn.commit(manifest.model_copy(update={"runs": runs}))
+    folder = txn.stage_folder(run_dir(run))
+    sidecar = write_table(
+        result,
+        frame,
+        folder / run_file(run, kind, ".parquet").name,
+        folder / run_file(run, kind, ".json").name,
+        name=result.name if isinstance(result, Table) else run,
+    )
+    _settings_model(sidecar.operation)
+    write_csv(frame, folder / run_file(run, kind, ".csv").name)
+    return RunEntry(frame_hash=sidecar.frame_hash)
 
 
 def read_run(project: str | os.PathLike[str], name: str) -> Table:
