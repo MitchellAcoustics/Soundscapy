@@ -297,7 +297,8 @@ def test_settings_file_other_section_is_ignored(tmp_path):
 
 def test_settings_file_missing_or_invalid_names_the_path(tmp_path):
     missing = tmp_path / "nope.toml"
-    with pytest.raises(SettingsError, match=re.escape(str(missing))):
+    # read_user_file quotes the path with repr, which doubles Windows backslashes.
+    with pytest.raises(SettingsError, match=re.escape(repr(str(missing)))):
         read_settings_file(missing)
     broken = write_text(tmp_path, "extends = \n")
     with pytest.raises(SettingsError, match=re.escape(str(broken))):
