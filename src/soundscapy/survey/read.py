@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Final, Literal, NoReturn
 import numpy as np
 from pydantic import StrictStr, field_validator
 
-from soundscapy import _data
 from soundscapy._frames import (
     bool_mask,
     column_text,
@@ -49,6 +48,7 @@ from soundscapy.errors import (
     _plural,
     _shown,
 )
+from soundscapy.instrument.lookup import find_circumplex
 from soundscapy.profiles import ResolvedSettings, resolve_settings
 from soundscapy.provenance import envelope, hash_file, hash_json
 from soundscapy.survey._ids import check_unique, join_id_parts, stripped_text
@@ -74,6 +74,10 @@ if TYPE_CHECKING:
 
     import pandas as pd
     from numpy.typing import ArrayLike, NDArray
+
+    from soundscapy.instrument.circumplex import Circumplex
+    from soundscapy.instrument.lookup import Instruments, ProjectContext
+    from soundscapy.profiles import Sections
 
 __all__ = [
     "ImportSettings",
@@ -202,6 +206,13 @@ class Survey:
         The file read.
     provenance : dict
         The provenance envelope.
+    circumplex : Circumplex
+        The instrument the mapping names, as the survey was read under it; ``project()``
+        uses it without looking the name up again.
+    project_context : ProjectContext or None, optional
+        For a survey read inside a project, that project's settings file and registered
+        instruments at the moment of reading, which ``project()`` applies; ``None`` for a
+        survey read outside a project.
 
     Raises
     ------
@@ -219,6 +230,8 @@ class Survey:
     settings: ImportSettings
     source: SourceRef
     provenance: dict[str, object]
+    circumplex: Circumplex
+    project_context: ProjectContext | None = None
 
     def __post_init__(self) -> None:
         """Copy the arrays read-only and the provenance deeply; check array lengths."""
@@ -275,7 +288,8 @@ class Survey:
         Survey
             The chosen responses: every per-response array, score table, id column and the
             status restricted to them, and ``data`` with a fresh index. The mapping,
-            settings, source and provenance are unchanged; ``self`` is unchanged.
+            settings, source, provenance, circumplex and project context are unchanged;
+            ``self`` is unchanged.
 
         Raises
         ------
@@ -294,6 +308,8 @@ class Survey:
             settings=self.settings,
             source=self.source,
             provenance=self.provenance,
+            circumplex=self.circumplex,
+            project_context=self.project_context,
         )
 
 
@@ -425,6 +441,7 @@ def resolve_import_settings(
     on_scale_violation: Literal["error", "exclude"] | _Unset = _UNSET,
     settings: ImportSettings | Mapping[str, object] | str | os.PathLike[str] | _Unset = _UNSET,
     profile: str | _Unset = _UNSET,
+    project: tuple[str, Sections] | None = None,
 ) -> ResolvedSettings[ImportSettings]:
     """Resolve the import settings from the keywords ``read_survey()`` and the loaders take.
 
@@ -437,14 +454,19 @@ def resolve_import_settings(
     settings : ImportSettings, mapping, str or os.PathLike, optional
         Every import setting at once, or the path of a settings file.
     profile : str, optional
-        The base profile; left unset, the settings file's ``extends``, else ``sal-2026``.
+        The base profile; left unset, the settings file's ``extends``, else the
+        ``extends`` of ``project``, else ``sal-2026``.
+    project : tuple of (str, dict), optional
+        A project's ``settings.toml`` as ``read_settings_file()`` returns it: the profile
+        it extends and its sections. Its ``[import]`` section ranks just above the
+        profile's, below the settings file's section, ``settings`` and the keywords.
 
     Returns
     -------
     ResolvedSettings
         The ``[import]`` section resolved by the one rule of spec 6.3.4 (the profile's
-        section, the file's section, ``settings``, then the keywords, validated once), with
-        the profile record and the overrides.
+        section, the project's section, the file's section, ``settings``, then the
+        keywords, validated once), with the profile record and the overrides.
 
     Raises
     ------
@@ -460,7 +482,12 @@ def resolve_import_settings(
     if quality is not _UNSET:
         keywords["quality"] = settings_layer(quality, model=QualitySettings, name="quality")
     return resolve_settings(
-        ImportSettings, "import", keywords=keywords, settings=settings, profile=profile
+        ImportSettings,
+        "import",
+        keywords=keywords,
+        settings=settings,
+        profile=profile,
+        project=project,
     )
 
 
@@ -499,9 +526,16 @@ def _read_survey(
     read_options: ReadOptions,
     resolution: ResolvedSettings[ImportSettings],
     data_refs: Sequence[Mapping[str, str]] = (),
+    instruments: Instruments | None = None,
+    project_context: ProjectContext | None = None,
 ) -> Survey:
-    """Read a survey from a path with resolved inputs; ``data_refs`` follow the circumplex's."""
+    """Read a survey from a path with resolved inputs; ``data_refs`` follow the circumplex's.
+
+    The mapping's circumplex is looked up once, among ``instruments`` and then the shipped
+    ones, and stored on the survey with ``project_context``.
+    """
     import_settings = resolution.settings
+    circ, circ_hash = find_circumplex(mapping.instrument, mapping.instrument_version, instruments)
     path = Path(source)
     options = _resolve(read_options, path)
     table = read_text_table(path, encoding=options.encoding, delimiter=options.delimiter)
@@ -544,9 +578,9 @@ def _read_survey(
     source_ref = SourceRef(name=path.name, hash=hash_file(path), read_options=options)
     circumplex_ref = {
         "kind": "circumplex",
-        "name": mapping.instrument,
-        "version": mapping.instrument_version,
-        "hash": _data.pin(f"circumplexes/{mapping.instrument}/{mapping.instrument_version}.toml"),
+        "name": circ.name,
+        "version": circ.version,
+        "hash": circ_hash,
     }
     blank_ok = set(ids.response_key_blank_ok)
     provenance = envelope(
@@ -575,6 +609,8 @@ def _read_survey(
         settings=import_settings,
         source=source_ref,
         provenance=provenance,
+        circumplex=circ,
+        project_context=project_context,
     )
 
 

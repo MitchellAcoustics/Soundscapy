@@ -23,12 +23,22 @@ from soundscapy.errors import (
     ScaleViolationError,
     SettingsError,
 )
+from soundscapy.instrument import circumplex, read_circumplex
 from soundscapy.provenance import envelope, hash_file
 from soundscapy.survey._ids import check_unique
 from soundscapy.survey.mapping import SurveyMapping
 from soundscapy.survey.read import ImportSettings, ReadOptions, read_survey
 from soundscapy.survey.status import Reason
-from tests._helpers import COMPLETE, CSV_ORDER, ONES, raw_mapping, write_csv
+from tests._helpers import (
+    COMPLETE,
+    CSV_ORDER,
+    INDOOR,
+    ONES,
+    indoor_instruments,
+    raw_mapping,
+    read_indoor,
+    write_csv,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures"
 KEY_CSV = FIXTURES / "survey_key.csv"
@@ -436,6 +446,7 @@ def test_survey_select(isd_survey):
     assert picked.language.tolist() == isd_survey.language[mask].tolist()
     assert picked.data.index.tolist() == list(range(picked.n()))
     assert picked.mapping == isd_survey.mapping
+    assert picked.circumplex == isd_survey.circumplex
     assert picked.settings == isd_survey.settings
     assert picked.source == isd_survey.source
     assert picked.provenance == isd_survey.provenance
@@ -491,5 +502,28 @@ def test_provenance_keys(path, ids, source, id_columns, response_id_columns):
             "name": "iso-12913-outdoor",
             "version": "1",
             "hash": _data.PINS["circumplexes/iso-12913-outdoor/1.toml"],
+        }
+    ]
+
+
+# --- the instrument a survey is read under ------------------------------------------------------
+
+
+def test_a_survey_read_outside_a_project_carries_the_shipped_circumplex_and_no_context():
+    survey = read_survey(KEY_CSV, _mapping())
+    assert survey.circumplex == circumplex("iso-12913-outdoor", "1")
+    assert survey.project_context is None
+
+
+def test_reading_with_registered_instruments_carries_the_instrument_and_its_file_hash():
+    survey = read_indoor(indoor_instruments())
+    assert survey.circumplex == read_circumplex(INDOOR / "circumplex.toml")
+    assert survey.project_context is None
+    assert survey.provenance["data_refs"] == [
+        {
+            "kind": "circumplex",
+            "name": "indoor-test",
+            "version": "1",
+            "hash": hash_file(INDOOR / "circumplex.toml"),
         }
     ]

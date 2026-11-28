@@ -232,7 +232,12 @@ def parse_toml(
 
 
 def validate(
-    cls: type[M], data: object, *, error: type[SoundscapyError] = SettingsError, context: str = ""
+    cls: type[M],
+    data: object,
+    *,
+    error: type[SoundscapyError] = SettingsError,
+    context: str = "",
+    validation_context: Mapping[str, object] | None = None,
 ) -> M:
     """Validate data into a model, raising a soundscapy error on failure.
 
@@ -246,6 +251,9 @@ def validate(
         The error raised when validation fails.
     context : str, optional
         What is validated; it starts the message as ``"<context>: "``.
+    validation_context : mapping, optional
+        Passed to pydantic as the validation context, which the model's validators read;
+        a ``SurveyMapping`` finds a project's registered instruments there.
 
     Returns
     -------
@@ -261,7 +269,7 @@ def validate(
         instrument a mapping names); pydantic would otherwise wrap it.
     """
     try:
-        return cls.model_validate(data)
+        return cls.model_validate(data, context=validation_context)
     except ValidationError as err:
         failure = err
     # Outside the except block, so the original keeps its own cause and context.

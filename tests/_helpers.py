@@ -13,15 +13,22 @@ from hypothesis import strategies as st
 
 from soundscapy._model import COL_FLAGS
 from soundscapy.errors import MediumConfidenceLanguageWarning
+from soundscapy.instrument.lookup import Instruments, read_circumplex
 from soundscapy.instrument.scale import Scale
 from soundscapy.projection.project import ProjectionSettings
+from soundscapy.provenance import hash_file
+from soundscapy.survey.mapping import _read_mapping
 from soundscapy.survey.quality import QualitySettings
+from soundscapy.survey.read import ReadOptions, _read_survey, resolve_import_settings
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from soundscapy.distribution.coordinates import Coordinates
+    from soundscapy.survey.read import Survey
 
+# The synthetic indoor circumplex (PRD FR-2.0) and the survey and mapping that use it.
+INDOOR = Path(__file__).parent / "fixtures" / "indoor"
 # The synthetic three-tier angle set and the small survey that exercises every resolver
 # branch: qaa High, qab Medium, qac Low with angles, qad absent, qae Low tier-only.
 SYNTHETIC_TIERS = Path(__file__).parent / "fixtures" / "synthetic_tiers"
@@ -110,3 +117,21 @@ def projection_settings(coords: Coordinates) -> ProjectionSettings:
 def flag_mask(coords: Coordinates, flag: str) -> np.ndarray:
     """Which rows carry ``flag`` in their ``ssp_flags`` label."""
     return np.array([flag in cell.split(";") for cell in coords.labels[COL_FLAGS].tolist()])
+
+
+def indoor_instruments() -> Instruments:
+    """The synthetic indoor circumplex as a project registers it: the object and its file hash."""
+    path = INDOOR / "circumplex.toml"
+    return Instruments(circumplexes=[(read_circumplex(path), hash_file(path))])
+
+
+def read_indoor(instruments: Instruments) -> Survey:
+    """Read the indoor survey and mapping with ``instruments`` as the workspace reads them."""
+    mapping = _read_mapping(INDOOR / "mapping.toml", instruments=instruments)
+    return _read_survey(
+        INDOOR / "survey.csv",
+        mapping,
+        read_options=ReadOptions(),
+        resolution=resolve_import_settings(),
+        instruments=instruments,
+    )

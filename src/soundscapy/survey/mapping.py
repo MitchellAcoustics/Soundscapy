@@ -18,14 +18,17 @@ from typing import TYPE_CHECKING, Any, Final, Literal, Self
 import numpy as np
 import pydantic
 import tomlkit
-from pydantic import Field, StrictFloat, StrictStr, model_validator
+from pydantic import Field, StrictFloat, StrictStr, ValidationInfo, model_validator
 
 from soundscapy._model import FloatPairs, FrozenModel, StrPairs, _to_pairs, parse_toml, validate
 from soundscapy.errors import CodingError, MappingError, _shown
-from soundscapy.instrument import Circumplex, Scale, circumplex
+from soundscapy.instrument import Circumplex, Scale
+from soundscapy.instrument.lookup import INSTRUMENTS_KEY, find_circumplex
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
+
+    from soundscapy.instrument.lookup import Instruments
 
 __all__ = [
     "GROUP_KEYS",
@@ -315,7 +318,9 @@ class SurveyMapping(FrozenModel):
     Raises
     ------
     DataReferenceError
-        If the instrument does not ship.
+        If the instrument is neither registered nor shipped. A project's registered
+        instruments reach validation as an ``Instruments`` value under ``"instruments"``
+        in pydantic's validation context; without one only shipped instruments resolve.
     """
 
     model_config = FrozenModel.model_config | {"populate_by_name": True}
@@ -350,9 +355,11 @@ class SurveyMapping(FrozenModel):
 
     @model_validator(mode="before")
     @classmethod
-    def _normalise(cls, data: Any) -> Any:  # noqa: ANN401  # pydantic passes raw input of any type
+    def _normalise(cls, data: Any, info: ValidationInfo) -> Any:  # noqa: ANN401  # pydantic passes raw input of any type
         if not isinstance(data, Mapping):
             return data  # a SurveyMapping instance, or bad input pydantic reports
+        context = info.context
+        instruments = context.get(INSTRUMENTS_KEY) if isinstance(context, Mapping) else None
         name = data.get("instrument", _DEFAULT_INSTRUMENT)
         version = data.get("instrument_version", _DEFAULT_INSTRUMENT_VERSION)
         groups = _as_dict(data.get("groups"))
@@ -361,7 +368,7 @@ class SurveyMapping(FrozenModel):
         attributes = _as_dict(groups.get("attributes"))
         if attributes is None:
             return data
-        circ = circumplex(name, version)  # DataReferenceError propagates unwrapped
+        circ, _ = find_circumplex(name, version, instruments)  # its errors propagate unwrapped
         attributes.setdefault("scale", circ.scale)
         columns = _pairs(attributes.get("columns"))
         if columns is not None:
@@ -625,11 +632,22 @@ def read_mapping(path: str | os.PathLike[str]) -> SurveyMapping:
     DataIntegrityError
         If the shipped instrument file does not match its pinned hash.
     """
+    return _read_mapping(path, instruments=None)
+
+
+def _read_mapping(
+    path: str | os.PathLike[str], *, instruments: Instruments | None
+) -> SurveyMapping:
+    """``read_mapping``, resolving the instrument among ``instruments`` before the shipped ones."""
     text = Path(path).read_text(encoding="utf-8")
     data = parse_toml(text, error=MappingError, source=os.fspath(path))
     _check_no_blanks(data, "")  # before validation, which would hide a blank behind its own error
     return validate(
-        SurveyMapping, data, error=MappingError, context=f"invalid mapping {os.fspath(path)}"
+        SurveyMapping,
+        data,
+        error=MappingError,
+        context=f"invalid mapping {os.fspath(path)}",
+        validation_context={INSTRUMENTS_KEY: instruments},
     )
 
 
@@ -653,8 +671,17 @@ def write_mapping(mapping: SurveyMapping, path: str | os.PathLike[str]) -> None:
     ------
     MappingError
         If the mapping holds a blank value, which ``read_mapping()`` would reject.
+    DataReferenceError
+        If the instrument does not ship.
     """
-    circ = circumplex(mapping.instrument, mapping.instrument_version)
+    _write_mapping(mapping, path, instruments=None)
+
+
+def _write_mapping(
+    mapping: SurveyMapping, path: str | os.PathLike[str], *, instruments: Instruments | None
+) -> None:
+    """``write_mapping``, resolving the instrument among ``instruments`` before the shipped ones."""
+    circ, _ = find_circumplex(mapping.instrument, mapping.instrument_version, instruments)
     data = _prune(mapping, mapping.model_dump(mode="json", by_alias=True))
     attributes = data["groups"]["attributes"]
     if mapping.groups.attributes.scale == circ.scale:

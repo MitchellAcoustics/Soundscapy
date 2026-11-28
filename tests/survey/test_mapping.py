@@ -23,8 +23,9 @@ from soundscapy.errors import (
     SettingsError,
 )
 from soundscapy.instrument import Scale, circumplex
+from soundscapy.instrument import lookup as lookup_module
+from soundscapy.instrument.lookup import INSTRUMENTS_KEY
 from soundscapy.provenance import hash_json
-from soundscapy.survey import mapping as mapping_module
 from soundscapy.survey.mapping import (
     GROUP_KEYS,
     GROUP_SCALES,
@@ -36,11 +37,13 @@ from soundscapy.survey.mapping import (
     ItemGroup,
     LanguageSpec,
     SurveyMapping,
+    _read_mapping,
+    _write_mapping,
     apply_coding,
     read_mapping,
     write_mapping,
 )
-from tests._helpers import LABELS, raw_mapping
+from tests._helpers import INDOOR, LABELS, indoor_instruments, raw_mapping
 
 FIXTURES = Path(__file__).parent / "fixtures"
 MINIMAL = FIXTURES / "minimal_mapping.toml"
@@ -237,6 +240,37 @@ def test_unknown_instrument_raises():
         SurveyMapping.model_validate({**_raw(), "instrument": "indoor"})
 
 
+def _indoor_raw() -> dict:
+    return tomllib.loads((INDOOR / "mapping.toml").read_text(encoding="utf-8"))
+
+
+def test_a_mapping_naming_a_registered_instrument_validates_with_it():
+    instruments = indoor_instruments()
+    mapping = SurveyMapping.model_validate(_indoor_raw(), context={INSTRUMENTS_KEY: instruments})
+    attributes = mapping.groups.attributes
+    assert [key for key, _ in attributes.columns] == [f"PAQ{i}" for i in range(1, 7)]
+    assert dict(attributes.columns)["PAQ2"] == "lively"
+    assert (attributes.scale.minimum, attributes.scale.maximum) == (1.0, 7.0)
+    with pytest.raises(DataReferenceError, match="indoor-test"):
+        SurveyMapping.model_validate(_indoor_raw())
+
+
+def test_private_mapping_reader_and_writer_resolve_a_registered_instrument(tmp_path):
+    instruments = indoor_instruments()
+    mapping = _read_mapping(INDOOR / "mapping.toml", instruments=instruments)
+    out = tmp_path / "out.toml"
+    _write_mapping(mapping, out, instruments=instruments)
+    text = out.read_text(encoding="utf-8")
+    # Attribute keys are written as the indoor instrument's reference labels.
+    assert 'comfortable = "comfortable"' in text
+    assert "PAQ1" not in text
+    assert _read_mapping(out, instruments=instruments) == mapping
+    with pytest.raises(DataReferenceError, match="indoor-test"):
+        read_mapping(INDOOR / "mapping.toml")
+    with pytest.raises(DataReferenceError, match="indoor-test"):
+        write_mapping(mapping, tmp_path / "shipped_only.toml")
+
+
 @pytest.mark.parametrize("raised", [DataIntegrityError, MappingError])
 def test_read_mapping_reraises_instrument_errors_unchanged(tmp_path, monkeypatch, raised):
     # Both subclass ValueError, so pydantic would wrap them inside the before-validator.
@@ -245,7 +279,7 @@ def test_read_mapping_reraises_instrument_errors_unchanged(tmp_path, monkeypatch
     def broken(*_args: object, **_kwargs: object) -> None:
         raise original
 
-    monkeypatch.setattr(mapping_module, "circumplex", broken)
+    monkeypatch.setattr(lookup_module, "circumplex", broken)
     path = _write_raw(tmp_path, _raw())
     with pytest.raises(raised) as info:
         read_mapping(path)

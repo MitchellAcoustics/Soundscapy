@@ -20,7 +20,7 @@ from soundscapy.instrument.angles import AngleSelection, AngleSetRef
 from soundscapy.projection.project import ProjectionSettings, project
 from soundscapy.provenance import hash_json
 from soundscapy.survey.read import read_survey
-from tests._helpers import ISD_FEATURES, ISD_MAPPING_CARRY
+from tests._helpers import ISD_FEATURES, ISD_MAPPING_CARRY, indoor_instruments, read_indoor
 
 FIXTURES = Path(__file__).parent / "fixtures"
 MAPPING = FIXTURES / "mapping.toml"
@@ -184,6 +184,18 @@ def test_settings_and_provenance(hand_survey):
     # The survey's refs come first; a named angle set would follow them, "equal" adds none.
     assert prov["data_refs"] == hand_survey.provenance["data_refs"]
     assert coords.circumplex == circumplex("iso-12913-outdoor", "1")
+
+
+def test_project_uses_the_circumplex_the_survey_carries():
+    # The indoor instrument does not ship, so no lookup by the mapping's instrument name
+    # could find it: the projection takes it from the survey.
+    survey = read_indoor(indoor_instruments())
+    coords = project(survey, angles="equal")
+    assert coords.circumplex == survey.circumplex
+    assert list(coords.to_frame().columns[-2:]) == ["ssp_Comfort", "ssp_Content"]
+    assert n_valid(coords) == 11
+    with pytest.raises(DataReferenceError, match="indoor-test"):
+        circumplex("indoor-test", "1")
 
 
 def test_origin_segment(hand_survey):
