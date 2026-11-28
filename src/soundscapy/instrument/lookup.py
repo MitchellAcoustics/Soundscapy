@@ -13,11 +13,10 @@ import dataclasses
 import os
 from typing import TYPE_CHECKING, Final
 
-from soundscapy import _data
 from soundscapy._model import from_toml, read_user_file
 from soundscapy.errors import DataReferenceError
 from soundscapy.instrument.angles import AngleSet, angle_set, angle_set_pin
-from soundscapy.instrument.circumplex import Circumplex, circumplex
+from soundscapy.instrument.circumplex import Circumplex, circumplex, circumplex_pin
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -35,8 +34,6 @@ __all__ = [
 
 INSTRUMENTS_KEY: Final = "instruments"
 """The key under which pydantic's validation context carries an ``Instruments`` value."""
-
-_CIRCUMPLEX_PREFIX: Final = "circumplexes"
 
 
 class Instruments:
@@ -151,7 +148,7 @@ def find_circumplex(
     if registered is not None:
         return registered
     shipped = circumplex(name, version)
-    return shipped, _data.pin(_data.relpath(_CIRCUMPLEX_PREFIX, name, version))
+    return shipped, circumplex_pin(name, version)
 
 
 def find_angle_set(

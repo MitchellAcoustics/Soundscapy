@@ -93,7 +93,7 @@ def test_run_saves_the_projection_as_dataset_dash_operation(root):
         coords = run(root, "project", "isd")
     assert len(record) == 1
     assert record[0].filename == __file__  # the warning points at the caller's line
-    assert sorted(read_project(root)[1].runs) == ["isd-project", "isd-status"]
+    assert sorted(read_project(root).runs) == ["isd-project", "isd-status"]
     assert_coordinates_equal(read_coordinates(root, "isd-project"), coords)
     assert coords.origin[0].dataset == "isd"
 
@@ -222,7 +222,7 @@ def test_a_default_run_name_over_the_name_rules_length_asks_for_a_name(root):
     assert project_files(root) == before
     with medium_warning():
         run(root, "project", dataset, name="long-project")
-    assert sorted(read_project(root)[1].runs) == [f"{dataset}-status", "long-project"]
+    assert sorted(read_project(root).runs) == [f"{dataset}-status", "long-project"]
 
 
 @pytest.mark.parametrize(

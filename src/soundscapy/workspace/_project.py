@@ -18,8 +18,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
-from soundscapy import _data
-from soundscapy._model import _UNSET, _Unset, from_toml, to_toml, validate, versioned_label
+from soundscapy._model import _UNSET, M, _Unset, from_toml, to_toml, validate, versioned_label
 from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
@@ -30,8 +29,8 @@ from soundscapy.errors import (
     RunExistsError,
     ScaleViolationError,
 )
-from soundscapy.instrument.angles import AngleSet, read_angle_set
-from soundscapy.instrument.circumplex import Circumplex
+from soundscapy.instrument.angles import AngleSet, read_angle_set, shipped_angle_sets
+from soundscapy.instrument.circumplex import Circumplex, shipped_circumplexes
 from soundscapy.instrument.lookup import Instruments, ProjectContext, read_circumplex
 from soundscapy.profiles import DEFAULT_PROFILE, read_settings_file
 from soundscapy.provenance import hash_bytes, hash_file
@@ -45,6 +44,8 @@ from soundscapy.survey.read import (
 )
 from soundscapy.workspace._io import replacing
 from soundscapy.workspace._layout import (
+    ANGLE_SETS,
+    CIRCUMPLEXES,
     FOLDERS,
     FROZEN_FOLDERS,
     GITATTRIBUTES,
@@ -52,16 +53,17 @@ from soundscapy.workspace._layout import (
     OS_METADATA_FILES,
     PROJECT_FILE,
     SETTINGS_FILE,
-    angle_set_file,
+    already_holds,
     check_name,
-    circumplex_file,
     context_file,
     dataset_dir,
     dataset_file,
     existing_name,
     file_name_problem,
+    listed_name,
     mapping_file,
     raw_file,
+    registered_file,
 )
 from soundscapy.workspace._records import (
     PROJECT_FORMAT,
@@ -129,20 +131,20 @@ class _Kind:
     """What registering and looking up differ in, between angle sets and circumplexes."""
 
     what: str
-    # The manifest's list of the registered files.
-    field: Literal["angle_sets", "circumplexes"]
-    # The folder under soundscapy's shipped data that holds the shipped ones.
-    shipped: str
-    file: Callable[[str, str], PurePosixPath]
+    # The project folder of the registered files, whose name is the manifest's list of them.
+    folder: PurePosixPath
+    # The (name, version) pairs soundscapy ships.
+    shipped: Callable[[], tuple[tuple[str, str], ...]]
     register: str
 
+    @property
+    def field(self) -> str:
+        """The manifest's list of the registered files, named as their folder is."""
+        return self.folder.name
 
-_ANGLE_SET: Final = _Kind(
-    "angle set", "angle_sets", "angle_sets", angle_set_file, "register_angle_set"
-)
-_CIRCUMPLEX: Final = _Kind(
-    "circumplex", "circumplexes", "circumplexes", circumplex_file, "register_circumplex"
-)
+
+_ANGLE_SET: Final = _Kind("angle set", ANGLE_SETS, shipped_angle_sets, "register_angle_set")
+_CIRCUMPLEX: Final = _Kind("circumplex", CIRCUMPLEXES, shipped_circumplexes, "register_circumplex")
 
 
 def init_project(path: str | os.PathLike[str]) -> Path:
@@ -310,16 +312,13 @@ def add_dataset(
     ``settings.toml`` ranks just above the profile.
     """
     root = Path(project)
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     _check_dataset_name(name)
     existing = existing_name(name, manifest.datasets)
     if existing is not None:
-        msg = f"the project already holds the dataset {existing!r}"
-        if existing != name:
-            msg += f", which is the same name as {name!r}"
         hint = "add the export under another name, or open the dataset with open_dataset"
-        raise ProjectEntryExistsError(msg, hint=hint)
-    status = check_name(_STATUS_RUN.format(dataset=name), what="run")
+        raise ProjectEntryExistsError(already_holds("dataset", existing, name), hint=hint)
+    status = _STATUS_RUN.format(dataset=name)
     taken = existing_name(status, manifest.runs)
     if taken is not None:
         msg = f"the project already holds the run {taken!r}, where the dataset {name!r} "
@@ -329,12 +328,13 @@ def add_dataset(
         msg = "add_dataset copies a survey from a file path (str or os.PathLike); in-memory "
         msg += f"data frames are not supported, got {type(source).__name__}"
         raise TypeError(msg)
-    _check_export_name(Path(source))
+    export_path = Path(source)
+    _check_export_name(export_path)
     context = _project_context(root, manifest)
     resolved = _mapping(mapping, context.instruments)
-    survey = _read(Path(source), resolved, _read_options(read_options), context)
-    data = Path(source).read_bytes()
-    actual = _unchanged(Path(source), data, survey.source.hash, what="export")
+    survey = _read(export_path, resolved, _read_options(read_options), context)
+    data = export_path.read_bytes()
+    actual = _unchanged(export_path, data, survey.source.hash, what="export")
     status_kind, status_frame = prepare_run(survey)
     record = DatasetRecord(
         source=survey.source.name,
@@ -346,16 +346,12 @@ def add_dataset(
     datasets = {**manifest.datasets, name: DatasetEntry(raw_hash=actual, context={})}
     runs = dict(manifest.runs)
     with transaction(root) as txn:
-        folder = txn.stage_folder(dataset_dir(name))
-
-        def staged(relpath: PurePosixPath) -> Path:
-            return folder / relpath.relative_to(dataset_dir(name))
-
-        raw = staged(raw_file(name, record.source))
+        txn.stage_folder(dataset_dir(name))
+        raw = txn.staged(raw_file(name, record.source))
         raw.parent.mkdir()
         raw.write_bytes(data)
-        _write_mapping(resolved, staged(mapping_file(name)), instruments=context.instruments)
-        write_text(staged(dataset_file(name)), to_toml(record))
+        _write_mapping(resolved, txn.staged(mapping_file(name)), instruments=context.instruments)
+        write_text(txn.staged(dataset_file(name)), to_toml(record))
         runs[status] = stage_run(txn, status, survey, status_kind, status_frame)
         txn.commit(manifest.model_copy(update={"datasets": datasets, "runs": runs}))
     return survey
@@ -412,7 +408,7 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
     mapping; spec 6.3.4: the project's ``settings.toml`` ranks just above the profile.
     """
     root = Path(project)
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     dataset = _dataset(root, manifest, name)
     record = _record(root, dataset)
     raw = root / raw_file(dataset, record.source)
@@ -490,7 +486,7 @@ def add_table(
     the manifest, and validates the key column against the dataset's mapping.
     """
     root = Path(project)
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     role = validate(ContextJoinSettings, {"level": level}, context="invalid add_table").level
     stored = _dataset(root, manifest, dataset)
     record = _record(root, stored)
@@ -520,7 +516,7 @@ def add_table(
         {"suffix": suffix, "hash": _unchanged(source, data, checked, what=f"{role} table")}
     )
     entry = manifest.datasets[stored]
-    listed = DatasetEntry(raw_hash=entry.raw_hash, context={**entry.context, role: table.hash})
+    listed = entry.model_copy(update={"context": {**entry.context, role: table.hash}})
     updated = record.model_copy(update={"context": {**record.context, role: table}})
     with transaction(root) as txn:
         if old is not None and old.suffix != suffix:
@@ -570,7 +566,7 @@ def context_table(
     Spec 6.5.1: a dataset may carry location and session tables, joined only on request.
     """
     root = Path(project)
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     stored = _dataset(root, manifest, dataset)
     record = _record(root, stored)
     table = record.context.get(level)
@@ -632,7 +628,7 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
     ``angle_sets/<name>/<version>.toml``.
     """
     root = Path(project)
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     source = Path(path)
     checked = _hash_before_read(source)
     _register(root, manifest, _ANGLE_SET, read_angle_set(source), source, checked)
@@ -687,7 +683,7 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
     shipped circumplexes.
     """
     root = Path(project)
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     source = Path(path)
     checked = _hash_before_read(source)
     _register(root, manifest, _CIRCUMPLEX, read_circumplex(source), source, checked)
@@ -723,47 +719,50 @@ def _register(
         )
     registered: tuple[RegisteredFile, ...] = getattr(manifest, kind.field)
     # Names equal after case-folding are one name, kept in one folder, so it has one spelling.
-    same_name = [entry for entry in registered if entry.name.casefold() == found.name.casefold()]
-    if same_name and same_name[0].name != found.name:
-        spelled = same_name[0].name
+    spelled = existing_name(found.name, [entry.name for entry in registered])
+    if spelled is not None and spelled != found.name:
+        first = next(entry for entry in registered if entry.name == spelled)
         msg = f"the {kind.what} {label!r} cannot be registered: the project registers the "
-        msg += f"{kind.what} {versioned_label(spelled, same_name[0].version)!r}, and "
+        msg += f"{kind.what} {versioned_label(spelled, first.version)!r}, and "
         msg += f"{found.name!r} is the name {spelled!r} spelled otherwise; names equal after "
         msg += "case-folding are the same name"
         hint = f"declare the name as {spelled!r}, the registered spelling, in the file"
         raise ProjectEntryExistsError(msg, hint=hint)
     data = source.read_bytes()
     digest = _unchanged(source, data, checked, what=f"{kind.what} file")
-    entries = {versioned_label(entry.name, entry.version): entry for entry in registered}
-    existing = existing_name(label, entries)
-    if existing is not None:
-        if entries[existing].hash == digest:
+    versions = {entry.version: entry for entry in registered if entry.name == found.name}
+    version = existing_name(found.version, versions)
+    if version is not None:
+        if versions[version].hash == digest:
             return
+        existing = versioned_label(found.name, version)
         msg = f"the project already registers the {kind.what} {existing!r} from a file with "
-        msg += f"hash {entries[existing].hash}; {os.fspath(source)!r}, which declares "
+        msg += f"hash {versions[version].hash}; {os.fspath(source)!r}, which declares "
         msg += f"{label!r}, has hash {digest}"
         hint = "give the file a new version to register it beside the registered one"
         raise ProjectEntryExistsError(msg, hint=hint)
     entry = RegisteredFile(name=found.name, version=found.version, hash=digest)
     with transaction(root) as txn:
-        txn.stage_file(kind.file(found.name, found.version)).write_bytes(data)
+        txn.stage_file(registered_file(kind.folder, found.name, found.version)).write_bytes(data)
         txn.commit(manifest.model_copy(update={kind.field: (*registered, entry)}))
 
 
 def _shipped_named(name: str) -> list[str]:
     """Each shipped angle set or circumplex whose name is ``name`` after case-folding."""
-    return [
-        f"the {kind.what} {versioned_label(shipped, version)!r}"
-        for kind in (_ANGLE_SET, _CIRCUMPLEX)
-        for shipped, version in _data.shipped(kind.shipped)
-        if shipped.casefold() == name.casefold()
-    ]
+    named: list[str] = []
+    for kind in (_ANGLE_SET, _CIRCUMPLEX):
+        shipped = kind.shipped()
+        spelled = existing_name(name, [shipped_name for shipped_name, _ in shipped])
+        named += [
+            f"the {kind.what} {versioned_label(shipped_name, version)!r}"
+            for shipped_name, version in shipped
+            if shipped_name == spelled
+        ]
+    return named
 
 
 def _check_dataset_name(name: str) -> None:
     """Refuse a dataset name that breaks the name rule, or leaves its status run none."""
-    # Checked first, so that a long name is refused as a dataset name, not as a run name
-    # the user never chose.
     if len(name) > _MAX_DATASET_NAME:
         status_run = _STATUS_RUN.format(dataset="<name>")
         msg = f"dataset name {name!r} is not allowed: it has {len(name)} characters, and a "
@@ -832,11 +831,7 @@ class _RegisteredInstruments(Instruments):
             If the file's bytes no longer match the registered hash; the message names the
             file and both hashes, and the hint the remedy.
         """
-        digest = self._circumplex_hashes.get((name, version))
-        if digest is None:
-            return None
-        text, what = _registered_text(self._root, _CIRCUMPLEX, name, version, digest)
-        return from_toml(Circumplex, text, context=what), digest
+        return self._registered(_CIRCUMPLEX, Circumplex, self._circumplex_hashes, name, version)
 
     def get_angle_set(self, name: str, version: str) -> tuple[AngleSet, str] | None:
         """Return a registered angle set, read from its checked file, and the file's hash.
@@ -860,37 +855,41 @@ class _RegisteredInstruments(Instruments):
             If the file's bytes no longer match the registered hash; the message names the
             file and both hashes, and the hint the remedy.
         """
-        digest = self._angle_set_hashes.get((name, version))
+        return self._registered(_ANGLE_SET, AngleSet, self._angle_set_hashes, name, version)
+
+    def _registered(
+        self,
+        kind: _Kind,
+        model: type[M],
+        hashes: Mapping[tuple[str, str], str],
+        name: str,
+        version: str,
+    ) -> tuple[M, str] | None:
+        """Return a registered file's object, read once its bytes check, and its hash.
+
+        ``None`` when ``hashes`` holds no file under that name and version. A label that
+        soundscapy now ships too is refused, since the registered file would silently stand
+        in for the published one.
+        """
+        digest = hashes.get((name, version))
         if digest is None:
             return None
-        text, what = _registered_text(self._root, _ANGLE_SET, name, version, digest)
-        return from_toml(AngleSet, text, context=what), digest
-
-
-def _registered_text(
-    root: Path, kind: _Kind, name: str, version: str, digest: str
-) -> tuple[str, str]:
-    """Return a registered file's text, once checked, and what it is for a message.
-
-    A label that soundscapy now ships too is refused, since the registered file would
-    silently stand in for the published one.
-    """
-    if (name, version) in _data.shipped(kind.shipped):
-        label = versioned_label(name, version)
-        msg = f"the project {os.fspath(root)!r} registers the {kind.what} {label!r}, which "
-        msg += "this soundscapy also ships; a registered label may not be a shipped one"
-        hint = f"change the name the project's file declares, register it with {kind.register}"
-        hint += ", and use that name"
-        raise ProjectEntryExistsError(msg, hint=hint)
-    path = root / kind.file(name, version)
-    what = f"registered {kind.what} file {os.fspath(path)!r}"
-    try:
-        data = read_checked(path, digest, what=f"registered {kind.what} file")
-    except DataIntegrityError as err:
-        hint = "restore the file's registered bytes, or give the edited file a new version "
-        hint += f"and register it with {kind.register}"
-        raise DataIntegrityError(str(err), hint=hint) from err
-    return data.decode("utf-8"), what
+        if (name, version) in kind.shipped():
+            label = versioned_label(name, version)
+            msg = f"the project {os.fspath(self._root)!r} registers the {kind.what} {label!r}, "
+            msg += "which this soundscapy also ships; a registered label may not be a shipped one"
+            hint = f"change the name the project's file declares, register it with {kind.register}"
+            hint += ", and use that name"
+            raise ProjectEntryExistsError(msg, hint=hint)
+        path = self._root / registered_file(kind.folder, name, version)
+        try:
+            data = read_checked(path, digest, what=f"registered {kind.what} file")
+        except DataIntegrityError as err:
+            hint = "restore the file's registered bytes, or give the edited file a new version "
+            hint += f"and register it with {kind.register}"
+            raise DataIntegrityError(str(err), hint=hint) from err
+        context = f"registered {kind.what} file {os.fspath(path)!r}"
+        return from_toml(model, data.decode("utf-8"), context=context), digest
 
 
 def _unchanged(source: Path, data: bytes, checked: str, *, what: str) -> str:
@@ -939,12 +938,8 @@ def _read(
 
 def _dataset(root: Path, manifest: Manifest, name: str) -> str:
     """Return the name a listed dataset is stored under, the same name as ``name``."""
-    stored = existing_name(name, manifest.datasets)
-    if stored is None:
-        msg = f"the project {os.fspath(root)!r} has no dataset {name!r}; its datasets: "
-        msg += f"{sorted(manifest.datasets)}"
-        raise DataReferenceError(msg, hint="add the export with add_dataset")
-    return stored
+    hint = "add the export with add_dataset"
+    return listed_name(root, name, manifest.datasets, what="dataset", hint=hint)
 
 
 def _record(root: Path, dataset: str) -> DatasetRecord:

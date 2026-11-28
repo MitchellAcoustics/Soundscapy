@@ -91,7 +91,7 @@ def test_add_dataset_returns_the_survey_and_stores_its_files(root):
         "n_rows": 1552,
         "context": {},
     }
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     assert manifest.datasets == {"isd": DatasetEntry(raw_hash=hash_file(SUBSET_CSV), context={})}
     assert list(manifest.runs) == ["isd-status"]
     status = read_run(root, "isd-status").frame
@@ -230,7 +230,7 @@ def test_a_dataset_name_leaving_no_room_for_its_status_run_is_refused(root, smal
     assert "run name" not in str(err.value)
     assert project_files(root) == before
     add_dataset(root, "a" * 57, small, _mapping())
-    assert list(read_project(root)[1].runs) == ["a" * 57 + "-status"]
+    assert list(read_project(root).runs) == ["a" * 57 + "-status"]
 
 
 @pytest.mark.parametrize("file_name", ["survey 10:30.csv", "survey?.csv"])

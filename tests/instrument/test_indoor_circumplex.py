@@ -59,7 +59,7 @@ def test_add_dataset_codes_six_attributes_on_1_to_7(indoor_project):
     assert survey.status.reasons[11] == (Reason.INCOMPLETE_ATTRIBUTES,)
     circumplex_ref = survey.provenance["data_refs"][0]
     assert circumplex_ref["name"] == "indoor-test"
-    registered = read_project(indoor_project.root)[1].circumplexes
+    registered = read_project(indoor_project.root).circumplexes
     assert circumplex_ref["hash"] == registered[0].hash
 
 

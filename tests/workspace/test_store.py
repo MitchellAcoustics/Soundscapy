@@ -29,7 +29,7 @@ _REGISTERED = PurePosixPath("angle_sets/satp-local/1.5.toml")
 def project(tmp_path) -> Path:
     """A project holding the run ``r1`` and the dataset ``isd`` with one context table."""
     root = init_project(tmp_path / "study")
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     with transaction(root) as txn:
         (txn.stage_folder(_RUN) / "table.csv").write_text("old run", encoding="utf-8")
         folder = txn.stage_folder(PurePosixPath("datasets/isd"))
@@ -60,7 +60,7 @@ def _snapshot(root: Path) -> dict[str, bytes | None]:
 
 
 def _manifest(root: Path) -> Manifest:
-    return read_project(root)[1]
+    return read_project(root)
 
 
 def _next(manifest: Manifest) -> Manifest:
@@ -97,6 +97,13 @@ def _stage_changes_then_fail(root: Path) -> None:
         _stage_changes(txn)
         msg = "interrupted"
         raise RuntimeError(msg)
+
+
+def _commit_nothing(root: Path) -> None:
+    """Commit a change that stages nothing and keeps the manifest: it only settles leftovers."""
+    manifest = _manifest(root)
+    with transaction(root) as txn:
+        txn.commit(manifest)
 
 
 def _assert_changes_committed(root: Path, manifest: Manifest) -> None:
@@ -200,8 +207,7 @@ def test_a_commit_killed_part_way_is_put_back_by_the_next_change(project, monkey
         with pytest.raises(_Killed):
             _commit_changes(project)
     assert _manifest(project) == manifest  # the commit never landed
-    with transaction(project):
-        pass
+    _commit_nothing(project)
     # Byte for byte: the old run, record and context table the manifest lists are back,
     # and the new folders and files are gone.
     assert _snapshot(project) == before
@@ -226,8 +232,7 @@ def test_a_commit_interrupted_after_its_manifest_is_replaced_keeps_the_change(pr
             _commit_changes(project)
     # The manifest lists the change, so its files stay and the old copies go.
     _assert_changes_committed(project, manifest)
-    with transaction(project):
-        pass
+    _commit_nothing(project)
     _assert_changes_committed(project, manifest)
 
 
@@ -255,12 +260,45 @@ def test_an_undo_step_that_fails_keeps_the_old_copy_for_the_next_change(project,
     assert err.value.__cause__.errno == errno.ENOSPC  # chained to the error that started it
     # Every other step was undone; only the old context table is still out of its place.
     assert _snapshot(project) == {k: v for k, v in before.items() if k != str(_OLD_CONTEXT)}
-    with transaction(project):
-        pass
+    _commit_nothing(project)
     assert _snapshot(project) == before
     assert not (project / ".staging").exists()
     _commit_changes(project)
     _assert_changes_committed(project, manifest)
+
+
+def test_a_change_refused_before_its_commit_leaves_an_interrupted_one_as_it_was(
+    project, monkeypatch
+):
+    before = _snapshot(project)
+    replace = os.replace
+    manifest_path = os.fspath(project / "manifest.json")
+    context = os.fspath(project / _OLD_CONTEXT)
+
+    def disk_full_and_context_locked(source, destination):
+        if os.fspath(destination) == manifest_path:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        if os.fspath(destination) == context:  # only putting the old table back moves onto it
+            raise PermissionError(errno.EACCES, "Permission denied", context)
+        replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", disk_full_and_context_locked)
+        with pytest.raises(OutputFileLockedError):
+            _commit_changes(project)
+    interrupted = _snapshot(project)
+    [leftover] = (project / ".staging").iterdir()
+    kept = {path.relative_to(leftover): path.is_file() for path in leftover.rglob("*")}
+    # A change refused inside its block, before its commit, settles nothing.
+    with pytest.raises(RuntimeError, match="interrupted"):
+        _stage_changes_then_fail(project)
+    assert _snapshot(project) == interrupted
+    assert list((project / ".staging").iterdir()) == [leftover]
+    assert {path.relative_to(leftover): path.is_file() for path in leftover.rglob("*")} == kept
+    # The next commit puts the old copy back.
+    _commit_nothing(project)
+    assert _snapshot(project) == before
+    assert not (project / ".staging").exists()
 
 
 _ISD = PurePosixPath("datasets/isd")
@@ -291,6 +329,18 @@ def test_a_path_inside_or_around_one_already_in_the_change_is_refused(project, f
         with pytest.raises(ValueError, match=re.escape(f"{str(first[1])!r}")):
             getattr(txn, second[0])(second[1])
     assert _snapshot(project) == before
+
+
+def test_a_file_in_a_staged_folder_is_committed_and_one_outside_it_is_refused(project):
+    manifest = _manifest(project)
+    with transaction(project) as txn:
+        txn.stage_folder(_RUN)
+        txn.staged(_RUN / "table.csv").write_text("new run", encoding="utf-8")
+        with pytest.raises(ValueError, match=re.escape(repr(str(_DATASET_FILE)))):
+            txn.staged(_DATASET_FILE)
+        txn.commit(manifest)
+    assert [path.name for path in (project / _RUN).iterdir()] == ["table.csv"]
+    assert (project / _RUN / "table.csv").read_text(encoding="utf-8") == "new run"
 
 
 def test_a_staging_folder_left_by_an_interrupted_run_is_ignored_then_cleaned(project):

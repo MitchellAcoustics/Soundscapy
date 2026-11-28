@@ -87,7 +87,7 @@ def test_saved_coordinates_read_back_equal(root, isd_coords, tmp_path):
     names = sorted(path.name for path in folder.iterdir())
     assert names == ["coordinates.csv", "coordinates.json", "coordinates.parquet"]
     expected_hash = frame_hash(isd_coords.to_frame())
-    assert read_project(root)[1].runs == {"isd-project": RunEntry(frame_hash=expected_hash)}
+    assert read_project(root).runs == {"isd-project": RunEntry(frame_hash=expected_hash)}
     # The run's CSV copy is what export writes for the same result.
     export(isd_coords, tmp_path / "export.csv")
     assert (folder / "coordinates.csv").read_bytes() == (tmp_path / "export.csv").read_bytes()
@@ -167,7 +167,7 @@ def _with_fixture_run(tmp_path) -> tuple[Path, dict]:
     shutil.copytree(RUN_FIXTURE, root / "runs" / "isd-location")
     sidecar = json.loads((RUN_FIXTURE / "table.json").read_text(encoding="utf-8"))
     entry = RunEntry(frame_hash=sidecar["frame_hash"])
-    write_manifest(root, read_project(root)[1].model_copy(update={"runs": {"isd-location": entry}}))
+    write_manifest(root, read_project(root).model_copy(update={"runs": {"isd-location": entry}}))
     return root, sidecar
 
 
@@ -257,7 +257,7 @@ def test_overwrite_replaces_the_whole_run(root, isd_survey, isd_coords, name):
     assert names == ["coordinates.csv", "coordinates.json", "coordinates.parquet"]
     assert [path.name for path in (root / "runs").iterdir()] == ["isd"]
     expected_hash = frame_hash(isd_coords.to_frame())
-    assert read_project(root)[1].runs == {"isd": RunEntry(frame_hash=expected_hash)}
+    assert read_project(root).runs == {"isd": RunEntry(frame_hash=expected_hash)}
     assert_coordinates_equal(read_coordinates(root, name), isd_coords)
 
 
@@ -290,7 +290,7 @@ def test_an_edited_table_is_refused_naming_both_hashes(root, isd_survey):
     edited = pq.read_table(path).to_pandas()
     edited.loc[0, COL_FLAGS] = "edited"
     pq.write_table(pa.Table.from_pandas(edited, preserve_index=False), path)
-    recorded = read_project(root)[1].runs["isd-status"].frame_hash
+    recorded = read_project(root).runs["isd-status"].frame_hash
     with pytest.raises(DataIntegrityError, match=re.escape(repr(str(path)))) as err:
         read_run(root, "isd-status")
     assert recorded in str(err.value)
@@ -302,7 +302,7 @@ def test_a_run_whose_files_are_another_runs_is_refused(root, isd_survey):
     save_run(root, "first", isd_survey.select(np.arange(isd_survey.n()) < 10))
     for name in ("status.parquet", "status.json"):
         shutil.copyfile(root / "runs" / "first" / name, root / "runs" / "all" / name)
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     with pytest.raises(DataIntegrityError, match=re.escape(manifest.runs["all"].frame_hash)) as err:
         read_run(root, "all")
     assert manifest.runs["first"].frame_hash in str(err.value)

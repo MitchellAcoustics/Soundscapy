@@ -14,7 +14,15 @@ from soundscapy._model import Citation, FrozenModel, StrPairs, from_toml, versio
 from soundscapy.errors import DataReferenceError, MappingError
 from soundscapy.instrument.scale import Scale
 
-__all__ = ["Attribute", "Axis", "Circumplex", "Translation", "circumplex"]
+__all__ = [
+    "Attribute",
+    "Axis",
+    "Circumplex",
+    "Translation",
+    "circumplex",
+    "circumplex_pin",
+    "shipped_circumplexes",
+]
 
 _DATA_PREFIX = "circumplexes"
 _POSITION = re.compile(r"^PAQ[1-9][0-9]*$")
@@ -300,10 +308,44 @@ def circumplex(name: str = "iso-12913-outdoor", version: str = "1") -> Circumple
     DataIntegrityError
         If the shipped file does not match its pin.
     """
-    shipped = _data.shipped(_DATA_PREFIX)
+    shipped = shipped_circumplexes()
     if (name, version) not in shipped:
         labels = [versioned_label(*pair) for pair in shipped]
         msg = f"no circumplex {name!r} version {version!r}; shipped: {labels}"
         raise DataReferenceError(msg)
     relpath = _data.relpath(_DATA_PREFIX, name, version)
     return from_toml(Circumplex, _data.read_bytes(relpath).decode("utf-8"))
+
+
+def circumplex_pin(name: str, version: str) -> str:
+    """Return the ``h1`` pin of a shipped circumplex.
+
+    Parameters
+    ----------
+    name : str
+        Instrument name, such as ``"iso-12913-outdoor"``.
+    version : str
+        Instrument version, such as ``"1"``.
+
+    Returns
+    -------
+    str
+        The hash recorded in ``_data.PINS`` for the instrument's file.
+
+    Raises
+    ------
+    DataReferenceError
+        If no such instrument ships.
+    """
+    return _data.pin(_data.relpath(_DATA_PREFIX, name, version))
+
+
+def shipped_circumplexes() -> tuple[tuple[str, str], ...]:
+    """List the circumplexes soundscapy ships.
+
+    Returns
+    -------
+    tuple of (str, str)
+        Sorted ``(name, version)`` pairs, such as ``("iso-12913-outdoor", "1")``.
+    """
+    return _data.shipped(_DATA_PREFIX)

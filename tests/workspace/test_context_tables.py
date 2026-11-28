@@ -69,7 +69,7 @@ def test_add_table_stores_the_table_and_records_its_hash(root, tmp_path):
     assert path.read_bytes() == source.read_bytes()
     record = tomllib.loads((root / "datasets" / "small" / "dataset.toml").read_text("utf-8"))
     assert record["context"] == {"location": {"suffix": ".csv", "hash": hash_file(source)}}
-    assert read_project(root)[1].datasets["small"].context == {"location": hash_file(source)}
+    assert read_project(root).datasets["small"].context == {"location": hash_file(source)}
 
 
 def test_the_stored_table_joins_onto_the_reopened_survey(root, tmp_path):
@@ -123,7 +123,7 @@ def test_overwrite_replaces_the_table_leaving_one_file_for_the_level(root, tmp_p
     folder = root / "datasets" / "small" / "context"
     assert [path.name for path in folder.iterdir()] == ["location.tsv"]
     assert context_table(root, "small", "location") == folder / "location.tsv"
-    assert read_project(root)[1].datasets["small"].context == {"location": hash_file(tsv)}
+    assert read_project(root).datasets["small"].context == {"location": hash_file(tsv)}
     assert _cities(root) == ["Rome", "Paris", "Rome"]
 
 

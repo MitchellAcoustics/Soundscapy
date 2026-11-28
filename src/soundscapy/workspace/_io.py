@@ -52,7 +52,7 @@ from soundscapy.provenance import canonical_json
 from soundscapy.survey._ids import _id_text, check_unique, join_id_parts, row_positions
 from soundscapy.survey.context import RESPONSE_ID
 from soundscapy.tables import Table
-from soundscapy.workspace._records import plain_json, result_frame, run_sidecar, sidecar_text
+from soundscapy.workspace._records import json_text, plain_json, result_frame, run_sidecar
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Iterable, Iterator, Sequence
@@ -64,7 +64,7 @@ if TYPE_CHECKING:
     from soundscapy.survey.read import Survey
     from soundscapy.workspace._records import Result, RunSidecar
 
-__all__ = ["attach", "export", "write_csv", "write_table"]
+__all__ = ["attach", "export", "locked_as", "write_csv", "write_table"]
 
 _LABELS: Final = (COL_INCLUDED, COL_REASONS, COL_FLAGS, COL_LANGUAGE, COL_ANGLE_SET)
 # The columns of a per-response table that attach leaves out: the response id it aligns by,
@@ -409,7 +409,7 @@ def write_table(
     """
     columns = write_parquet(frame, table)
     record = run_sidecar(result, frame, columns, name=name)
-    sidecar.write_text(sidecar_text(record), encoding="utf-8", newline="\n")
+    sidecar.write_text(json_text(record), encoding="utf-8", newline="\n")
     return record
 
 
@@ -450,7 +450,7 @@ def replacing(path: Path) -> Generator[Path, None, None]:
     """
     temp = _beside(path, "tmp")
     try:
-        with _locked_as(path):
+        with locked_as(path):
             _refuse_read_only(path)
             yield temp
             temp.replace(path)
@@ -489,18 +489,18 @@ def replacing_pair(table: Path, sidecar: Path) -> Generator[tuple[Path, Path], N
     """
     table_temp, sidecar_temp, backup = _beside(table, "tmp"), _beside(sidecar, "tmp"), None
     try:
-        with _locked_as(sidecar):
+        with locked_as(sidecar):
             _refuse_read_only(sidecar)
-        with _locked_as(table):
+        with locked_as(table):
             _refuse_read_only(table)
             yield table_temp, sidecar_temp
             if table.exists():
                 backup = _beside(table, "bak")
                 table.replace(backup)
         try:
-            with _locked_as(table):
+            with locked_as(table):
                 table_temp.replace(table)
-            with _locked_as(sidecar):
+            with locked_as(sidecar):
                 sidecar_temp.replace(sidecar)
         except BaseException:
             if backup is None:
@@ -532,14 +532,41 @@ def _refuse_read_only(path: Path) -> None:
 
 
 @contextlib.contextmanager
-def _locked_as(path: Path) -> Generator[None, None, None]:
-    """Raise a ``PermissionError`` in the block as ``OutputFileLockedError`` naming ``path``."""
+def locked_as(
+    path: Path,
+    *,
+    action: str = "written: it is read-only, open in another program",
+    remedy: str = "make it writable",
+) -> Generator[None, None, None]:
+    """Raise a ``PermissionError`` in the block as ``OutputFileLockedError`` naming ``path``.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        The file or folder the message names.
+    action : str, optional
+        What cannot be done to it and why, completing ``"<path> cannot be "``; by default
+        ``"written: it is read-only, open in another program"``. The message ends
+        ``", or its folder is not writable"``.
+    remedy : str, optional
+        What the hint suggests besides closing the file, ``"make it writable"`` by
+        default.
+
+    Yields
+    ------
+    None
+        Control, for the block that writes or moves ``path``.
+
+    Raises
+    ------
+    OutputFileLockedError
+        If the block raises ``PermissionError``, which it is chained to.
+    """
     try:
         yield
     except PermissionError as err:
-        msg = f"{os.fspath(path)!r} cannot be written: it is read-only, open in another "
-        msg += "program, or its folder is not writable"
-        hint = "close the file, for example in Excel, or make it writable, and try again"
+        msg = f"{os.fspath(path)!r} cannot be {action}, or its folder is not writable"
+        hint = f"close the file, for example in Excel, or {remedy}, and try again"
         raise OutputFileLockedError(msg, hint=hint) from err
 
 

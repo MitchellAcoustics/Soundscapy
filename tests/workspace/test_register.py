@@ -104,7 +104,7 @@ def test_a_registered_circumplex_is_used_by_add_dataset_and_open_dataset(root):
     register_circumplex(root, INDOOR_FILE)
     stored = root / "circumplexes" / "indoor-test" / "1.toml"
     assert stored.read_bytes() == INDOOR_FILE.read_bytes()
-    assert read_project(root)[1].circumplexes == (
+    assert read_project(root).circumplexes == (
         RegisteredFile(name="indoor-test", version="1", hash=hash_file(INDOOR_FILE)),
     )
     indoor = read_circumplex(INDOOR_FILE)
@@ -123,7 +123,7 @@ def test_a_registered_angle_set_is_recorded_with_its_file_hash(root):
     register_angle_set(root, SYNTHETIC_FILE)
     stored = root / "angle_sets" / "synthetic-tiers" / "1.toml"
     assert stored.read_bytes() == SYNTHETIC_FILE.read_bytes()
-    assert read_project(root)[1].angle_sets == (
+    assert read_project(root).angle_sets == (
         RegisteredFile(name="synthetic-tiers", version="1", hash=hash_file(SYNTHETIC_FILE)),
     )
 
@@ -271,7 +271,7 @@ def test_a_registered_name_in_its_registered_spelling_takes_a_new_version(root, 
     path = _relabelled(SYNTHETIC_FILE, tmp_path, "synthetic-tiers", "2")
     register_angle_set(root, path)
     assert (root / "angle_sets" / "synthetic-tiers" / "2.toml").read_bytes() == path.read_bytes()
-    assert read_project(root)[1].angle_sets == (
+    assert read_project(root).angle_sets == (
         RegisteredFile(name="synthetic-tiers", version="1", hash=hash_file(SYNTHETIC_FILE)),
         RegisteredFile(name="synthetic-tiers", version="2", hash=hash_file(path)),
     )
@@ -396,7 +396,7 @@ def test_add_table_reads_the_mapping_with_the_registered_circumplex(root, tmp_pa
     table = tmp_path / "sites.csv"
     table.write_bytes(b"site,room\nA,library\n")
     add_table(root, "indoor", "location", table)
-    assert read_project(root)[1].datasets["indoor"].context == {"location": hash_file(table)}
+    assert read_project(root).datasets["indoor"].context == {"location": hash_file(table)}
 
 
 def test_registering_never_changes_what_the_shipped_loaders_return(root):

@@ -19,14 +19,16 @@ character; not ending in a space or ``.``; and not a Windows device name before 
 
 from __future__ import annotations
 
+import os
 import re
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Final
 
-from soundscapy.errors import ProjectFormatError
+from soundscapy.errors import DataReferenceError, ProjectFormatError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Collection, Iterable
+    from pathlib import Path
 
 __all__ = [
     "ANGLE_SETS",
@@ -43,16 +45,17 @@ __all__ = [
     "RUNS",
     "SETTINGS_FILE",
     "STAGING",
-    "angle_set_file",
+    "already_holds",
     "check_name",
-    "circumplex_file",
     "context_file",
     "dataset_dir",
     "dataset_file",
     "existing_name",
     "file_name_problem",
+    "listed_name",
     "mapping_file",
     "raw_file",
+    "registered_file",
     "run_dir",
     "run_file",
 ]
@@ -204,6 +207,66 @@ def existing_name(name: str, names: Iterable[str]) -> str | None:
     return next((known for known in names if known.casefold() == key), None)
 
 
+def listed_name(
+    project: Path, name: str, names: Collection[str], *, what: str, hint: str = ""
+) -> str:
+    """Return the name among a project's ``names`` that is the same name as ``name``.
+
+    Parameters
+    ----------
+    project : pathlib.Path
+        The project folder, which the message names.
+    name : str
+        The name looked for.
+    names : collection of str
+        The names the project lists, such as its datasets.
+    what : str
+        What the names name, such as ``"dataset"``.
+    hint : str, optional
+        What to try next if there is none, such as how to add one.
+
+    Returns
+    -------
+    str
+        The name as the project lists it, as ``existing_name`` finds it.
+
+    Raises
+    ------
+    DataReferenceError
+        If ``names`` holds none; the message names the project and lists ``names``.
+    """
+    listed = existing_name(name, names)
+    if listed is None:
+        msg = f"the project {os.fspath(project)!r} has no {what} {name!r}; its {what}s: "
+        msg += f"{sorted(names)}"
+        raise DataReferenceError(msg, hint=hint)
+    return listed
+
+
+def already_holds(what: str, existing: str, name: str) -> str:
+    """Return the message that the project already holds a name, for a refusal to add it.
+
+    Parameters
+    ----------
+    what : str
+        What the name names, such as ``"run"``.
+    existing : str
+        The name the project holds, as ``existing_name`` found it.
+    name : str
+        The name asked for, which may be ``existing`` spelled otherwise.
+
+    Returns
+    -------
+    str
+        ``"the project already holds the <what> <existing>"``, followed by ``", which is the
+        same name as <name>"`` when the two are spelled differently.
+    """
+    msg = f"the project already holds the {what} {existing!r}"
+    if existing != name:
+        msg += f", which is the same name as {name!r}"
+    return msg
+
+
 def dataset_dir(dataset: str) -> PurePosixPath:
     """Return a dataset's folder: ``datasets/<dataset>``.
 
@@ -326,11 +389,13 @@ def run_file(run: str, table: str, suffix: str) -> PurePosixPath:
     return run_dir(run) / f"{table}{suffix}"
 
 
-def angle_set_file(name: str, version: str) -> PurePosixPath:
-    """Return a registered angle set file: ``angle_sets/<name>/<version>.toml``.
+def registered_file(folder: PurePosixPath, name: str, version: str) -> PurePosixPath:
+    """Return a registered file: ``<folder>/<name>/<version>.toml``.
 
     Parameters
     ----------
+    folder : pathlib.PurePosixPath
+        The folder of its kind, ``ANGLE_SETS`` or ``CIRCUMPLEXES``.
     name : str
         The name the file declares.
     version : str
@@ -341,22 +406,4 @@ def angle_set_file(name: str, version: str) -> PurePosixPath:
     pathlib.PurePosixPath
         The file, relative to the project folder.
     """
-    return ANGLE_SETS / name / f"{version}.toml"
-
-
-def circumplex_file(name: str, version: str) -> PurePosixPath:
-    """Return a registered circumplex file: ``circumplexes/<name>/<version>.toml``.
-
-    Parameters
-    ----------
-    name : str
-        The name the file declares.
-    version : str
-        The version the file declares.
-
-    Returns
-    -------
-    pathlib.PurePosixPath
-        The file, relative to the project folder.
-    """
-    return CIRCUMPLEXES / name / f"{version}.toml"
+    return folder / name / f"{version}.toml"

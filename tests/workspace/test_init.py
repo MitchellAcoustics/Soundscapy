@@ -64,7 +64,7 @@ def test_init_project_succeeds_on_an_empty_folder(tmp_path):
     folder = tmp_path / "study"
     folder.mkdir()
     init_project(folder)
-    assert read_project(folder)[1] == _EMPTY
+    assert read_project(folder) == _EMPTY
 
 
 @pytest.mark.parametrize("name", [".DS_Store", "Thumbs.db", "desktop.ini"])
@@ -74,7 +74,7 @@ def test_init_project_succeeds_on_a_folder_holding_only_an_os_metadata_file(tmp_
     folder.mkdir()
     (folder / name).write_bytes(b"written by the file browser")
     init_project(folder)
-    assert read_project(folder)[1] == _EMPTY
+    assert read_project(folder) == _EMPTY
     assert (folder / name).read_bytes() == b"written by the file browser"
 
 
@@ -106,14 +106,16 @@ def test_init_project_refuses_an_existing_project(tmp_path):
 # --- The reader every workspace function starts with --------------------------------------------
 
 
-def test_the_reader_returns_the_project_file_and_the_manifest(tmp_path):
+def test_the_reader_returns_the_manifest_of_a_valid_project_file(tmp_path):
     root = init_project(tmp_path / "study")
-    project, manifest = read_project(root)
+    manifest = read_project(root)
+    text = (root / "soundscapy-project.toml").read_text(encoding="utf-8")
+    project = ProjectFile.model_validate(tomllib.loads(text))
     assert isinstance(project, ProjectFile)
     assert project.format == 1
     assert project.soundscapy_version == soundscapy.__version__
     assert manifest == _EMPTY
-    assert read_project(str(root)) == (project, manifest)
+    assert read_project(str(root)) == manifest
 
 
 def test_a_folder_without_a_project_file_is_not_a_project(tmp_path):

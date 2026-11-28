@@ -19,25 +19,23 @@ from typing import TYPE_CHECKING, Any, Final, get_args
 from soundscapy._frames import array_kind, columns_float, frame_hash, numpy_column, read_parquet
 from soundscapy._model import _UNSET, FrozenModel, _Unset, validate
 from soundscapy.distribution.coordinates import Coordinates
-from soundscapy.errors import (
-    DataIntegrityError,
-    DataReferenceError,
-    ProjectFormatError,
-    RunExistsError,
-)
+from soundscapy.errors import DataReferenceError, ProjectFormatError, RunExistsError
 from soundscapy.projection.project import (
     ProjectionSettings,
     _project,
     _resolve_projection_settings,
 )
+from soundscapy.provenance import check_digest
 from soundscapy.survey.context import ContextJoinSettings
 from soundscapy.survey.read import ImportSettings
 from soundscapy.tables import Table
 from soundscapy.workspace._io import export, write_csv, write_table
 from soundscapy.workspace._layout import (
     MAX_NAME_LENGTH,
+    already_holds,
     check_name,
     existing_name,
+    listed_name,
     run_dir,
     run_file,
 )
@@ -182,7 +180,7 @@ def save_run(
     and a CSV copy, and ``save_run`` without ``overwrite=True`` refuses an existing run.
     """
     root = Path(project)
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     stored = _run_name(manifest, name, overwrite=overwrite)
     kind, frame = prepare_run(result)
     runs = dict(manifest.runs)
@@ -199,9 +197,7 @@ def _run_name(manifest: Manifest, name: str, *, overwrite: bool) -> str:
     check_name(name, what="run")
     existing = existing_name(name, manifest.runs)
     if existing is not None and not overwrite:
-        msg = f"the project already holds the run {existing!r}"
-        if existing != name:
-            msg += f", which is the same name as {name!r}"
+        msg = already_holds("run", existing, name)
         raise RunExistsError(msg, hint="pass overwrite=True to replace it")
     return name if existing is None else existing
 
@@ -209,8 +205,8 @@ def _run_name(manifest: Manifest, name: str, *, overwrite: bool) -> str:
 def prepare_run(result: Table | Coordinates | Survey) -> tuple[ResultKind, pd.DataFrame]:
     """Check a result can be saved as a run, and return what its saved table holds and is.
 
-    Call it before opening the change that saves the run, so a result refused here leaves
-    the project, and any change an interrupted call left in it, as they were.
+    Call it before opening the change that saves the run, so a result refused here is
+    refused before anything is staged.
 
     Parameters
     ----------
@@ -269,16 +265,16 @@ def stage_run(
     TypeError, ValueError, DataReferenceError
         As ``save_run`` raises them for a column, the provenance or the operation.
     """
-    folder = txn.stage_folder(run_dir(run))
+    txn.stage_folder(run_dir(run))
     sidecar = write_table(
         result,
         frame,
-        folder / run_file(run, kind, ".parquet").name,
-        folder / run_file(run, kind, ".json").name,
+        txn.staged(run_file(run, kind, ".parquet")),
+        txn.staged(run_file(run, kind, ".json")),
         name=result.name if isinstance(result, Table) else run,
     )
     _settings_model(sidecar.operation)
-    write_csv(frame, folder / run_file(run, kind, ".csv").name)
+    write_csv(frame, txn.staged(run_file(run, kind, ".csv")))
     return RunEntry(frame_hash=sidecar.frame_hash)
 
 
@@ -532,7 +528,7 @@ def run(
     from soundscapy.workspace._project import _dataset, open_dataset  # noqa: PLC0415
 
     root = Path(project)
-    manifest = read_project(root)[1]
+    manifest = read_project(root)
     stored = _dataset(root, manifest, dataset)
     wanted = f"{stored}-{operation}" if name is _UNSET else name
     # Checked before the name rule, so that a default too long is refused as the default,
@@ -585,12 +581,8 @@ def _settings_model(operation: str) -> type[FrozenModel]:
 
 def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
     """Return a listed run's stored name, sidecar and table, once the table's hash checks."""
-    manifest = read_project(root)[1]
-    run = existing_name(name, manifest.runs)
-    if run is None:
-        msg = f"the project {os.fspath(root)!r} has no run {name!r}; its runs: "
-        msg += f"{sorted(manifest.runs)}"
-        raise DataReferenceError(msg)
+    manifest = read_project(root)
+    run = listed_name(root, name, manifest.runs, what="run")
     kinds = [kind for kind in _KINDS if (root / run_file(run, kind, ".json")).is_file()]
     if len(kinds) != 1:
         folder = root / run_dir(run)
@@ -610,11 +602,9 @@ def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
         ("its sidecar", sidecar.frame_hash),
         ("the manifest", manifest.runs[run].frame_hash),
     )
+    what = f"table {os.fspath(table_path)!r} of run {run!r}"
     for source, expected in recorded:
-        if actual != expected:
-            msg = f"table {os.fspath(table_path)!r} of run {run!r} has hash {actual}, "
-            msg += f"expected {expected}, which {source} records"
-            raise DataIntegrityError(msg, hint=_CHANGED_HINT)
+        check_digest(actual, expected, what=what, source=source, hint=_CHANGED_HINT)
     return run, sidecar, frame
 
 

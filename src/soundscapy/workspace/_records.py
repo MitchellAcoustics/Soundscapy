@@ -45,11 +45,11 @@ __all__ = [
     "ResultKind",
     "RunEntry",
     "RunSidecar",
+    "json_text",
     "plain_json",
     "result_frame",
     "result_kind",
     "run_sidecar",
-    "sidecar_text",
 ]
 
 Result: TypeAlias = Table | Coordinates | Survey
@@ -375,7 +375,7 @@ def run_sidecar(
     Returns
     -------
     RunSidecar
-        The sidecar; ``sidecar_text`` gives its file text.
+        The sidecar; ``json_text`` gives its file text.
 
     Raises
     ------
@@ -413,17 +413,25 @@ def run_sidecar(
     )
 
 
-def sidecar_text(sidecar: RunSidecar) -> str:
-    """Return a sidecar's file text: indented JSON, non-ASCII text kept, one final newline.
+def json_text(model: FrozenModel) -> str:
+    """Return a JSON file's text, such as a sidecar's or the manifest's.
+
+    The text is the model's file form as indented JSON, non-ASCII text kept, with one final
+    newline.
 
     Parameters
     ----------
-    sidecar : RunSidecar
-        The sidecar.
+    model : FrozenModel
+        The record, such as a ``RunSidecar`` or the ``Manifest``.
 
     Returns
     -------
     str
         The text; write it as UTF-8 with LF line ends on every platform.
+
+    Raises
+    ------
+    ValueError
+        If the record holds a non-finite float, which JSON cannot hold.
     """
-    return json.dumps(dump_json(sidecar), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    return json.dumps(dump_json(model), indent=2, ensure_ascii=False, allow_nan=False) + "\n"

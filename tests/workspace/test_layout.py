@@ -76,9 +76,9 @@ def test_paths_follow_the_project_layout():
     assert _layout.run_file("isd-project", "coordinates", ".parquet") == PurePosixPath(
         "runs/isd-project/coordinates.parquet"
     )
-    assert _layout.angle_set_file("satp-local", "1.5") == PurePosixPath(
+    assert _layout.registered_file(_layout.ANGLE_SETS, "satp-local", "1.5") == PurePosixPath(
         "angle_sets/satp-local/1.5.toml"
     )
-    assert _layout.circumplex_file("indoor-test", "1") == PurePosixPath(
+    assert _layout.registered_file(_layout.CIRCUMPLEXES, "indoor-test", "1") == PurePosixPath(
         "circumplexes/indoor-test/1.toml"
     )
