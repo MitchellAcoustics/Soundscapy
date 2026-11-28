@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
 
-from pydantic import Field, JsonValue, StrictInt, StrictStr
+from pydantic import Field, JsonValue, StrictInt, StrictStr, field_validator
 
 from soundscapy._frames import ColumnKind, frame_hash, new_frame
 from soundscapy._model import COL_RESPONSE_ID, FrozenModel, axis_column, dump_json
@@ -22,6 +22,7 @@ from soundscapy.instrument import Circumplex
 from soundscapy.provenance import canonical_json
 from soundscapy.survey.read import ReadOptions, Survey
 from soundscapy.tables import Table
+from soundscapy.workspace._layout import file_name_problem
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -122,7 +123,9 @@ class DatasetRecord(FrozenModel):
     Attributes
     ----------
     source : str
-        The name of the file the raw data was copied from, which the raw file keeps.
+        The name of the file the raw data was copied from, which the raw file keeps: a
+        file name macOS, Linux and Windows all accept, with no folder in it (see
+        ``file_name_problem``), so the raw file stays inside the dataset's ``raw`` folder.
     raw_hash : str
         The ``h1`` hash of the raw file's bytes.
     read_options : ReadOptions
@@ -138,6 +141,15 @@ class DatasetRecord(FrozenModel):
     read_options: ReadOptions
     n_rows: StrictInt = Field(ge=0)
     context: dict[StrictStr, ContextTableRecord]
+
+    @field_validator("source")
+    @classmethod
+    def _portable_file_name(cls, source: str) -> str:
+        problem = file_name_problem(source)
+        if problem is not None:
+            msg = f"the raw file name {source!r} is not allowed: {problem}"
+            raise ValueError(msg)
+        return source
 
 
 class RunEntry(FrozenModel):

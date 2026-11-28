@@ -30,7 +30,7 @@ from soundscapy.errors import (
 )
 from soundscapy.instrument.lookup import Instruments, ProjectContext
 from soundscapy.profiles import DEFAULT_PROFILE, read_settings_file
-from soundscapy.provenance import hash_bytes
+from soundscapy.provenance import hash_bytes, hash_file
 from soundscapy.survey.context import ContextJoinSettings
 from soundscapy.survey.mapping import SurveyMapping, _read_mapping, _write_mapping
 from soundscapy.survey.read import (
@@ -45,6 +45,7 @@ from soundscapy.workspace._layout import (
     FOLDERS,
     FROZEN_FOLDERS,
     GITATTRIBUTES,
+    MAX_NAME_LENGTH,
     OS_METADATA_FILES,
     PROJECT_FILE,
     SETTINGS_FILE,
@@ -53,6 +54,7 @@ from soundscapy.workspace._layout import (
     dataset_dir,
     dataset_file,
     existing_name,
+    file_name_problem,
     mapping_file,
     raw_file,
 )
@@ -64,7 +66,7 @@ from soundscapy.workspace._records import (
     Manifest,
     ProjectFile,
 )
-from soundscapy.workspace._runs import stage_run
+from soundscapy.workspace._runs import prepare_run, stage_run
 from soundscapy.workspace._settings import save_settings
 from soundscapy.workspace._store import (
     read_checked,
@@ -85,6 +87,13 @@ __all__ = ["add_dataset", "add_table", "context_table", "init_project", "open_da
 
 # A dataset keeps its status as the run "<dataset>-status".
 _STATUS_RUN: Final = "{dataset}-status"
+# The longest dataset name whose status run's name keeps to the name rule's length.
+_MAX_DATASET_NAME: Final = MAX_NAME_LENGTH - len(_STATUS_RUN.format(dataset=""))
+_FILE_NAME_HINT: Final = (
+    "rename the export to a file name macOS, Linux and Windows all accept, for example "
+    "with '-' in place of ':', then add it again"
+)
+_CHANGED_HINT: Final = "add it again once no other program is writing to it"
 # The stored suffix of a context table, by the format its suffix gave it.
 _TABLE_SUFFIXES: Final[Mapping[str, Literal[".csv", ".tsv"]]] = {"csv": ".csv", "tsv": ".tsv"}
 # Inside a project no read takes settings keywords: on_scale_violation comes from settings.toml.
@@ -186,7 +195,7 @@ def add_dataset(
     *,
     read_options: ReadOptions | Mapping[str, object] | _Unset = _UNSET,
 ) -> Survey:
-    """Add a survey export and its mapping to a project, and return the survey read from it.
+    r"""Add a survey export and its mapping to a project, and return the survey read from it.
 
     The export is read as ``read_survey()`` reads it, under the project's ``settings.toml``
     as it now stands: its ``[import]`` section ranks just above the profile's, and its
@@ -206,10 +215,16 @@ def add_dataset(
     project : str or os.PathLike
         The project folder.
     name : str
-        The dataset's name: 1 to 64 ASCII letters, digits, ``.``, ``_`` or ``-``, starting
-        with a letter or digit. Names equal after case-folding are the same name.
+        The dataset's name: 1 to 57 ASCII letters, digits, ``.``, ``_`` or ``-``, starting
+        with a letter or digit. Names equal after case-folding are the same name. Other
+        project names may have 64 characters, but the dataset keeps its status as the run
+        ``<name>-status``, whose name must keep to those 64.
     source : str or os.PathLike
-        The survey export, a ``.csv`` or ``.tsv`` file. Data frames are not accepted.
+        The survey export, a ``.csv`` or ``.tsv`` file. Data frames are not accepted. The
+        project keeps the export under its file name, so the name must be one macOS,
+        Linux and Windows all accept: none of ``/``, ``\``, ``:``, ``*``, ``?``, ``"``,
+        ``<``, ``>``, ``|`` or a control character, no space or ``.`` at its end, and not
+        a Windows device name such as ``nul.csv``.
     mapping : SurveyMapping, str or os.PathLike
         The mapping, or a mapping TOML file.
     read_options : ReadOptions or mapping, optional
@@ -225,8 +240,8 @@ def add_dataset(
     Raises
     ------
     ProjectFormatError
-        If ``project`` is not a project, or ``name``, or the status run's name it gives,
-        breaks the name rule.
+        If ``project`` is not a project, or ``name`` is longer than 57 characters or breaks
+        the name rule.
     ProjectEntryExistsError
         If the project holds a dataset of that name.
     RunExistsError
@@ -244,6 +259,8 @@ def add_dataset(
         and both hashes.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program.
+    FileFormatError
+        If the export's file name is one Windows cannot hold; the hint says to rename it.
     MappingError, FileFormatError, EncodingError, ColumnCollisionError
         As ``read_survey()`` raises them.
     MissingResponseIdError, DuplicateResponseIdError, CodingError
@@ -259,7 +276,7 @@ def add_dataset(
     """
     root = Path(project)
     manifest = read_project(root)[1]
-    check_name(name, what="dataset")
+    _check_dataset_name(name)
     existing = existing_name(name, manifest.datasets)
     if existing is not None:
         msg = f"the project already holds the dataset {existing!r}"
@@ -277,16 +294,13 @@ def add_dataset(
         msg = "add_dataset copies a survey from a file path (str or os.PathLike); in-memory "
         msg += f"data frames are not supported, got {type(source).__name__}"
         raise TypeError(msg)
+    _check_export_name(Path(source))
     context = _project_context(root)
     resolved = _mapping(mapping, context.instruments)
     survey = _read(Path(source), resolved, _read_options(read_options), context)
     data = Path(source).read_bytes()
-    actual = hash_bytes(data)
-    if actual != survey.source.hash:
-        msg = f"the export {os.fspath(source)!r} changed while it was being added: it has hash "
-        msg += f"{actual}, but was read with hash {survey.source.hash}"
-        hint = "add it again once no other program is writing to it"
-        raise DataIntegrityError(msg, hint=hint)
+    actual = _unchanged(Path(source), data, survey.source.hash, what="export")
+    status_kind, status_frame = prepare_run(survey)
     record = DatasetRecord(
         source=survey.source.name,
         raw_hash=actual,
@@ -307,7 +321,7 @@ def add_dataset(
         raw.write_bytes(data)
         _write_mapping(resolved, staged(mapping_file(name)), instruments=context.instruments)
         write_text(staged(dataset_file(name)), to_toml(record))
-        runs[status] = stage_run(txn, status, survey)
+        runs[status] = stage_run(txn, status, survey, status_kind, status_frame)
         txn.commit(manifest.model_copy(update={"datasets": datasets, "runs": runs}))
     return survey
 
@@ -421,6 +435,9 @@ def add_table(
         included), or the file is malformed.
     EncodingError
         If the file is not UTF-8 text; the hint says to re-save it as UTF-8.
+    DataIntegrityError
+        If the file changed between its key column being checked and its being copied; the
+        message names it and both hashes.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program.
 
@@ -440,7 +457,7 @@ def add_table(
         msg = f"the dataset {stored!r} already holds a {role!r} table"
         raise ProjectEntryExistsError(msg, hint="pass overwrite=True to replace it")
     mapping_path = root / mapping_file(stored)
-    mapping = _read_mapping(mapping_path, instruments=_project_context(root).instruments)
+    mapping = _read_mapping(mapping_path, instruments=_project_instruments(root))
     key = getattr(mapping.ids, role)
     if not key:
         msg = f"cannot add a {role} table to the dataset {stored!r}: its mapping names no "
@@ -448,13 +465,15 @@ def add_table(
         hint = f"map the {role} column under [ids] in {os.fspath(mapping_path)!r}"
         raise MappingError(msg, hint=hint)
     source = Path(path)
-    header, suffix = _table_header(source)
+    header, suffix, checked = _table_header(source)
     if key not in header:
         msg = f"the {role} table {os.fspath(source)!r} has no column {key!r}, the {role} id "
         msg += f"column of the dataset's mapping; its columns: {header}"
         raise MappingError(msg, hint=f"name the table's {role} column {key!r}")
     data = source.read_bytes()
-    table = ContextTableRecord(suffix=suffix, hash=hash_bytes(data))
+    table = ContextTableRecord(
+        suffix=suffix, hash=_unchanged(source, data, checked, what=f"{role} table")
+    )
     entry = manifest.datasets[stored]
     listed = DatasetEntry(raw_hash=entry.raw_hash, context={**entry.context, role: table.hash})
     updated = record.model_copy(update={"context": {**record.context, role: table}})
@@ -519,12 +538,54 @@ def context_table(
     return path
 
 
+def _check_dataset_name(name: str) -> None:
+    """Refuse a dataset name that breaks the name rule, or leaves its status run none."""
+    # Checked first, so that a long name is refused as a dataset name, not as a run name
+    # the user never chose.
+    if len(name) > _MAX_DATASET_NAME:
+        status_run = _STATUS_RUN.format(dataset="<name>")
+        msg = f"dataset name {name!r} is not allowed: it has {len(name)} characters, and a "
+        msg += f"dataset name has at most {_MAX_DATASET_NAME}, so that its status run, "
+        msg += f"{status_run!r}, keeps to the {MAX_NAME_LENGTH} characters of every name"
+        hint = f"choose a dataset name of at most {_MAX_DATASET_NAME} characters"
+        raise ProjectFormatError(msg, hint=hint)
+    check_name(name, what="dataset")
+
+
+def _check_export_name(source: Path) -> None:
+    """Refuse an export whose file name, which its raw copy keeps, Windows cannot hold."""
+    problem = file_name_problem(source.name)
+    if problem is not None:
+        msg = f"the export {os.fspath(source)!r} cannot be added: the project keeps it under "
+        msg += f"its file name, and {source.name!r} is not allowed: {problem}"
+        raise FileFormatError(msg, hint=_FILE_NAME_HINT)
+
+
 def _project_context(root: Path) -> ProjectContext:
     """Return what a survey read in the project carries: its settings file and instruments."""
-    # A project cannot register a circumplex or an angle set yet, so none is held here.
     return ProjectContext(
-        settings=read_settings_file(root / SETTINGS_FILE), instruments=Instruments()
+        settings=read_settings_file(root / SETTINGS_FILE), instruments=_project_instruments(root)
     )
+
+
+def _project_instruments(root: Path) -> Instruments:  # noqa: ARG001  # read once files register
+    """Return the circumplexes and angle sets registered in the project."""
+    # A project cannot register a circumplex or an angle set yet, so none is held here.
+    return Instruments()
+
+
+def _unchanged(source: Path, data: bytes, checked: str, *, what: str) -> str:
+    """Return the hash of the bytes copied from ``source``, if it is the hash it was read with.
+
+    A file that changed between being checked and being copied would put bytes nobody
+    checked into the project, pinned by their hash.
+    """
+    actual = hash_bytes(data)
+    if actual != checked:
+        msg = f"the {what} {os.fspath(source)!r} changed while it was being added: it has "
+        msg += f"hash {actual}, but was read with hash {checked}"
+        raise DataIntegrityError(msg, hint=_CHANGED_HINT)
+    return actual
 
 
 def _mapping(
@@ -573,17 +634,20 @@ def _record(root: Path, dataset: str) -> DatasetRecord:
     return read_toml(path, DatasetRecord, what=f"dataset record {os.fspath(path)!r}")
 
 
-def _table_header(source: Path) -> tuple[list[str], Literal[".csv", ".tsv"]]:
-    """Return a context table's header and the suffix it is stored with.
+def _table_header(source: Path) -> tuple[list[str], Literal[".csv", ".tsv"], str]:
+    """Return a context table's header, the suffix it is stored with and the hash it was read at.
 
     The file is read as ``join_context()`` reads one: UTF-8, its delimiter told by its suffix.
+    Its hash is taken before the read, so a change during the read shows in the copy's hash.
     """
     try:
         options = _resolve(ReadOptions(), source)
     except FileFormatError as err:
         raise FileFormatError(str(err), hint=_TABLE_SUFFIX_HINT) from err
+    checked = hash_file(source)
     try:
         table = read_text_table(source, encoding=options.encoding, delimiter=options.delimiter)
     except EncodingError as err:
         raise EncodingError(str(err), hint=_UTF8_HINT) from err
-    return [str(column) for column in table.frame.columns], _TABLE_SUFFIXES[options.format]
+    header = [str(column) for column in table.frame.columns]
+    return header, _TABLE_SUFFIXES[options.format], checked

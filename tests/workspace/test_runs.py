@@ -134,6 +134,30 @@ def test_a_label_that_would_not_read_back_is_refused_on_saving(root, isd_coords,
     assert _snapshot(root) == before
 
 
+@pytest.mark.parametrize(
+    ("refused", "message"),
+    [("not-a-result", "expected a Table, Coordinates or Survey"), ("integer-label", "'visits'")],
+)
+def test_a_refused_result_leaves_an_interrupted_change_as_it_was(
+    root, isd_coords, refused, message
+):
+    # What an interrupted change left: the next change to the project settles it, so a
+    # result refused before any change opens must leave it alone.
+    leftover = root / ".staging" / "0123456789abcdef"
+    (leftover / "old").mkdir(parents=True)
+    (leftover / "old" / "kept.txt").write_bytes(b"old copy")
+    staging = sorted(path.relative_to(root).as_posix() for path in (root / ".staging").rglob("*"))
+    result = object()
+    if refused == "integer-label":
+        labels = {**isd_coords.labels, "visits": np.arange(isd_coords.n())}
+        result = dataclasses.replace(isd_coords, labels=labels)
+    with pytest.raises(TypeError, match=re.escape(message)):
+        save_run(root, "refused", result)  # ty: ignore[invalid-argument-type]  # deliberate: refused
+    after = sorted(path.relative_to(root).as_posix() for path in (root / ".staging").rglob("*"))
+    assert after == staging
+    assert (leftover / "old" / "kept.txt").read_bytes() == b"old copy"
+
+
 # --- read_run -----------------------------------------------------------------------------------
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 from pathlib import Path
@@ -14,6 +15,7 @@ from soundscapy.datasets import isd
 from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
+    FileFormatError,
     MappingError,
     ProjectEntryExistsError,
     ProjectFormatError,
@@ -219,6 +221,29 @@ def test_a_dataset_name_breaking_the_name_rule_is_refused(root, small):
     assert project_files(root) == before
 
 
+def test_a_dataset_name_leaving_no_room_for_its_status_run_is_refused(root, small):
+    # The status run "<name>-status" must keep to the 64 characters of every name.
+    before = project_files(root)
+    with pytest.raises(ProjectFormatError, match=re.escape(f"dataset name {'a' * 58!r}")) as err:
+        add_dataset(root, "a" * 58, small, _mapping())
+    assert "at most 57" in str(err.value)
+    assert "run name" not in str(err.value)
+    assert project_files(root) == before
+    add_dataset(root, "a" * 57, small, _mapping())
+    assert list(read_project(root)[1].runs) == ["a" * 57 + "-status"]
+
+
+@pytest.mark.parametrize("file_name", ["survey 10:30.csv", "survey?.csv"])
+def test_an_export_whose_file_name_windows_cannot_hold_is_refused(root, tmp_path, file_name):
+    # Never written: the name is refused before the export is read.
+    source = tmp_path / file_name
+    before = project_files(root)
+    with pytest.raises(FileFormatError, match=re.escape(repr(file_name))) as err:
+        add_dataset(root, "survey", source, _mapping())
+    assert "rename" in err.value.hint
+    assert project_files(root) == before
+
+
 def test_a_run_holding_the_status_run_name_is_not_replaced(root, small):
     save_run(root, "small-status", read_survey(small, _mapping()))
     before = project_files(root)
@@ -269,6 +294,35 @@ def test_a_dataset_record_that_is_not_one_is_refused(root, small):
     record.write_text('source = "small.csv"\n', encoding="utf-8")
     with pytest.raises(ProjectFormatError, match=re.escape(repr(str(record)))):
         open_dataset(root, "small")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("", id="empty"),
+        pytest.param(".", id="dot"),
+        pytest.param("..", id="dot-dot"),
+        pytest.param("/abs/small.csv", id="absolute"),
+        pytest.param("../../small.csv", id="parent"),
+        pytest.param("raw\\small.csv", id="backslash"),
+        pytest.param("survey 10:30.csv", id="colon"),
+        pytest.param('small".csv', id="quote"),
+        pytest.param("tab\tsmall.csv", id="control"),
+        pytest.param("small.csv ", id="trailing-space"),
+        pytest.param("small.csv.", id="trailing-dot"),
+        pytest.param("nul.csv", id="device"),
+    ],
+)
+def test_a_record_whose_source_is_no_portable_file_name_is_refused(root, small, source):
+    add_dataset(root, "small", small, _mapping())
+    record = root / "datasets" / "small" / "dataset.toml"
+    text = record.read_text(encoding="utf-8")
+    # A JSON string of these characters is the same TOML basic string.
+    edited = text.replace('source = "small.csv"', f"source = {json.dumps(source)}")
+    record.write_text(edited, encoding="utf-8")
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(record)))) as err:
+        open_dataset(root, "small")
+    assert "source" in str(err.value)
 
 
 def test_a_changed_raw_file_is_refused(root, small):

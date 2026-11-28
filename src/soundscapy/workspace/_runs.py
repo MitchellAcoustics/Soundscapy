@@ -44,7 +44,7 @@ if TYPE_CHECKING:
     from soundscapy.survey.read import Survey
     from soundscapy.workspace._store import Transaction
 
-__all__ = ["export_run", "read_coordinates", "read_run", "save_run", "stage_run"]
+__all__ = ["export_run", "prepare_run", "read_coordinates", "read_run", "save_run", "stage_run"]
 
 # The settings model of each operation whose result a run can hold, by the name its
 # provenance records: a sidecar's settings validate back into it.
@@ -131,13 +131,50 @@ def save_run(
             msg += f", which is the same name as {name!r}"
         raise RunExistsError(msg, hint="pass overwrite=True to replace it")
     run = name if existing is None else existing
+    kind, frame = prepare_run(result)
     runs = dict(manifest.runs)
     with transaction(root) as txn:
-        runs[run] = stage_run(txn, run, result)
+        runs[run] = stage_run(txn, run, result, kind, frame)
         txn.commit(manifest.model_copy(update={"runs": runs}))
 
 
-def stage_run(txn: Transaction, run: str, result: Table | Coordinates | Survey) -> RunEntry:
+def prepare_run(result: Table | Coordinates | Survey) -> tuple[ResultKind, pd.DataFrame]:
+    """Check a result can be saved as a run, and return what its saved table holds and is.
+
+    Call it before opening the change that saves the run, so a result refused here leaves
+    the project, and any change an interrupted call left in it, as they were.
+
+    Parameters
+    ----------
+    result : Table, Coordinates or Survey
+        The result to save.
+
+    Returns
+    -------
+    tuple of (str, pandas.DataFrame)
+        ``result_kind(result)`` and ``result_frame(result)``, for ``stage_run``.
+
+    Raises
+    ------
+    TypeError
+        If ``result`` is not a ``Table``, ``Coordinates`` or ``Survey``, or a
+        ``Coordinates`` label is not a bool, float64 or text array (the message names the
+        label).
+    """
+    kind = result_kind(result)
+    frame = result_frame(result)
+    if isinstance(result, Coordinates):
+        _check_labels(result)
+    return kind, frame
+
+
+def stage_run(
+    txn: Transaction,
+    run: str,
+    result: Table | Coordinates | Survey,
+    kind: ResultKind,
+    frame: pd.DataFrame,
+) -> RunEntry:
     """Write a run's folder into a change to a project, as ``save_run`` saves it.
 
     Parameters
@@ -149,6 +186,10 @@ def stage_run(txn: Transaction, run: str, result: Table | Coordinates | Survey) 
         holds.
     result : Table, Coordinates or Survey
         The result to save.
+    kind : {"coordinates", "table", "status"}
+        What its saved table holds, as ``prepare_run`` returned it.
+    frame : pandas.DataFrame
+        Its saved table, as ``prepare_run`` returned it.
 
     Returns
     -------
@@ -158,12 +199,8 @@ def stage_run(txn: Transaction, run: str, result: Table | Coordinates | Survey) 
     Raises
     ------
     TypeError, ValueError, DataReferenceError
-        As ``save_run`` raises them for ``result``.
+        As ``save_run`` raises them for a column, the provenance or the operation.
     """
-    kind = result_kind(result)
-    frame = result_frame(result)
-    if isinstance(result, Coordinates):
-        _check_labels(result)
     folder = txn.stage_folder(run_dir(run))
     sidecar = write_table(
         result,

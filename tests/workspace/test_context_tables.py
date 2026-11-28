@@ -19,7 +19,14 @@ from soundscapy.errors import (
 from soundscapy.provenance import hash_file
 from soundscapy.survey.context import join_context
 from soundscapy.survey.mapping import SurveyMapping
-from soundscapy.workspace import add_dataset, add_table, context_table, init_project, open_dataset
+from soundscapy.workspace import (
+    _project,
+    add_dataset,
+    add_table,
+    context_table,
+    init_project,
+    open_dataset,
+)
 from soundscapy.workspace._store import read_project
 from tests._helpers import COMPLETE, COMPLETE_B, LABELS, project_files, raw_mapping, write_csv
 
@@ -147,3 +154,37 @@ def test_context_table_of_a_level_not_added_lists_the_levels(root, tmp_path):
     add_table(root, "small", "location", _table(tmp_path))
     with pytest.raises(DataReferenceError, match=re.escape("['location']")):
         context_table(root, "small", "session")
+
+
+@pytest.mark.parametrize("settings", ["missing", "typo"])
+def test_add_table_does_not_read_settings_toml(root, tmp_path, settings):
+    path = root / "settings.toml"
+    if settings == "missing":
+        path.unlink()
+    else:
+        path.write_text('extends = "sal-2026@1\n', encoding="utf-8")
+    source = _table(tmp_path)
+    add_table(root, "small", "location", source)
+    stored = context_table(root, "small", "location")
+    assert stored.read_bytes() == source.read_bytes()
+
+
+def test_a_table_changed_while_being_added_is_refused(root, tmp_path, monkeypatch):
+    source = _table(tmp_path)
+    checked = hash_file(source)
+    read = _project.read_text_table  # the read the change must follow
+
+    def read_then_edit(*args, **kwargs):
+        table = read(*args, **kwargs)
+        with source.open("ab") as handle:
+            handle.write(b"C,Paris\n")
+        return table
+
+    monkeypatch.setattr(_project, "read_text_table", read_then_edit)
+    before = project_files(root)
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(source)))) as err:
+        add_table(root, "small", "location", source)
+    assert checked in str(err.value)
+    assert hash_file(source) in str(err.value)
+    assert "no other program is writing to it" in err.value.hint
+    assert project_files(root) == before

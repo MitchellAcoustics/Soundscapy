@@ -1,4 +1,4 @@
-"""The names of a project folder's files and folders, and the rule every project name follows.
+r"""The names of a project folder's files and folders, and the rule every project name follows.
 
 This module alone spells a project file or folder name. Every path it builds is relative to
 the project folder, in POSIX form, so the same path names a file in the project, in a
@@ -10,6 +10,11 @@ rule is what all three accept: 1 to 64 ASCII letters, digits, ``.``, ``_`` or ``
 starting with a letter or digit, not ending in ``.``, and not a Windows device name such as
 ``con`` or ``com1``, alone or before a dot. Names equal after case-folding are the same
 name, since macOS and Windows file systems ignore case by default.
+
+A file the project keeps under its own name, as a dataset's raw file keeps the export's,
+must be a file name all three accept too (``file_name_problem``): not empty, ``.`` or
+``..``; no ``/``, ``\``, ``:``, ``*``, ``?``, ``"``, ``<``, ``>``, ``|`` or control
+character; not ending in a space or ``.``; and not a Windows device name before a dot.
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ __all__ = [
     "FROZEN_FOLDERS",
     "GITATTRIBUTES",
     "MANIFEST_FILE",
+    "MAX_NAME_LENGTH",
     "OS_METADATA_FILES",
     "PROJECT_FILE",
     "RUNS",
@@ -44,6 +50,7 @@ __all__ = [
     "dataset_dir",
     "dataset_file",
     "existing_name",
+    "file_name_problem",
     "mapping_file",
     "raw_file",
     "run_dir",
@@ -83,7 +90,10 @@ OS_METADATA_FILES: Final = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 A folder holding only these is empty enough to become a project; they are left in it.
 """
 
-_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+MAX_NAME_LENGTH: Final = 64
+"""The most characters a project name may have."""
+
+_NAME: Final = re.compile(rf"[A-Za-z0-9][A-Za-z0-9._-]{{0,{MAX_NAME_LENGTH - 1}}}")
 # Windows reserves these names for devices, alone or followed by an extension.
 _DEVICES: Final = frozenset(
     {
@@ -94,6 +104,13 @@ _DEVICES: Final = frozenset(
         *(f"{port}{digit}" for port in ("com", "lpt") for digit in "0123456789"),
     }
 )
+# Windows refuses these in a file name: nine marks and the control characters 0 to 31.
+_WINDOWS_FORBIDDEN: Final = frozenset('/\\:*?"<>|') | {chr(code) for code in range(32)}
+
+
+def _is_device(name: str) -> bool:
+    """Return whether Windows reserves ``name`` for a device, alone or before a dot."""
+    return name.split(".", 1)[0].casefold() in _DEVICES
 
 
 def check_name(name: str, *, what: str) -> str:
@@ -125,12 +142,46 @@ def check_name(name: str, *, what: str) -> str:
         )
     elif name.endswith("."):
         reason = "a name cannot end in '.', which Windows drops"
-    elif name.split(".", 1)[0].casefold() in _DEVICES:
+    elif _is_device(name):
         reason = "Windows reserves it for a device"
     else:
         return name
     msg = f"{what} name {name!r} is not allowed: {reason}"
     raise ProjectFormatError(msg)
+
+
+def file_name_problem(name: str) -> str | None:
+    r"""Return why a file name cannot be kept in a project, or ``None`` if it can.
+
+    A project is copied between macOS, Linux and Windows, so a file it keeps under the name
+    it came with needs a name all three accept, and one that stays inside its folder.
+
+    Parameters
+    ----------
+    name : str
+        The file name, without any folder.
+
+    Returns
+    -------
+    str or None
+        Why the name is refused, for a message: it is empty, ``.`` or ``..``; it holds
+        ``/``, ``\``, ``:``, ``*``, ``?``, ``"``, ``<``, ``>``, ``|`` or a control
+        character (code points 0 to 31), which Windows refuses and of which ``/`` and
+        ``\`` would name another folder; it ends in a space or ``.``, which Windows
+        drops; or it is a Windows device name such as ``nul``, alone or before a dot
+        (``nul.csv``). ``None`` if it is none of these.
+    """
+    if name in {"", ".", ".."}:
+        return "it names no file"
+    forbidden = sorted({char for char in name if char in _WINDOWS_FORBIDDEN})
+    if forbidden:
+        shown = ", ".join(repr(char) for char in forbidden)
+        return f"it holds {shown}, which a file name on Windows cannot hold"
+    if name.endswith((" ", ".")):
+        return "it ends in a space or '.', which Windows drops"
+    if _is_device(name):
+        return "Windows reserves it for a device"
+    return None
 
 
 def existing_name(name: str, names: Iterable[str]) -> str | None:
