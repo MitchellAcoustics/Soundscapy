@@ -1,21 +1,23 @@
-"""Saving a result to a project as a run, and reading the run back.
+"""Saving a result to a project as a run, reading the run back, and running an operation.
 
 A run is one result saved under a name, in its own folder ``runs/<run>/``: the table as
 ``<table>.parquet``, its sidecar ``<table>.json`` and a copy ``<table>.csv`` to open in a
 spreadsheet, where ``<table>`` says what the result is (``coordinates``, ``table`` or
 ``status``). The sidecar is the authoritative record of the settings, provenance and notes;
 the manifest lists the run with the hash of its table. A reader restores each column's
-kind, then checks the table's hash against both before trusting it.
+kind, then checks the table's hash against both before trusting it. ``run`` opens a
+dataset again, runs an operation on it under the project's settings and saves the result.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, get_args
+from typing import TYPE_CHECKING, Any, Final, get_args
 
 from soundscapy._frames import array_kind, columns_float, frame_hash, numpy_column, read_parquet
-from soundscapy._model import FrozenModel, validate
+from soundscapy._model import _UNSET, FrozenModel, _Unset, validate
 from soundscapy.distribution.coordinates import Coordinates
 from soundscapy.errors import (
     DataIntegrityError,
@@ -23,7 +25,11 @@ from soundscapy.errors import (
     ProjectFormatError,
     RunExistsError,
 )
-from soundscapy.projection.project import ProjectionSettings
+from soundscapy.projection.project import (
+    ProjectionSettings,
+    _project,
+    _resolve_projection_settings,
+)
 from soundscapy.survey.context import ContextJoinSettings
 from soundscapy.survey.read import ImportSettings
 from soundscapy.tables import Table
@@ -39,12 +45,24 @@ from soundscapy.workspace._records import (
 from soundscapy.workspace._store import read_json, read_project, transaction
 
 if TYPE_CHECKING:
+    from collections.abc import Callable, Mapping
+
     import pandas as pd
 
+    from soundscapy.profiles import ResolvedSettings
     from soundscapy.survey.read import Survey
+    from soundscapy.workspace._records import Manifest
     from soundscapy.workspace._store import Transaction
 
-__all__ = ["export_run", "prepare_run", "read_coordinates", "read_run", "save_run", "stage_run"]
+__all__ = [
+    "export_run",
+    "prepare_run",
+    "read_coordinates",
+    "read_run",
+    "run",
+    "save_run",
+    "stage_run",
+]
 
 # The settings model of each operation whose result a run can hold, by the name its
 # provenance records: a sidecar's settings validate back into it.
@@ -60,6 +78,42 @@ _CHANGED_HINT: Final = (
     "the run's files were changed after it was saved; save the result again, or run the "
     "operation again"
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Operation:
+    """How ``run`` drives an operation, as the two private halves of its public function.
+
+    ``resolve`` takes the survey, the keywords ``settings_keywords`` names and the project's
+    ``settings.toml`` pair, and resolves the operation's settings; ``body`` takes the survey,
+    that resolution, the keywords ``keywords`` names, the project's instruments and the
+    dataset's name, and returns the result. The public function calls the same two, so a
+    run and a call of it on a survey ``open_dataset`` returned cannot differ. A keyword the
+    caller leaves out is passed unset.
+    """
+
+    resolve: Callable[..., ResolvedSettings[Any]]
+    settings_keywords: tuple[str, ...]
+    body: Callable[..., Coordinates]
+    keywords: tuple[str, ...]
+
+
+# The operations run drives, by name.
+_OPERATIONS: Final[Mapping[str, _Operation]] = {
+    "project": _Operation(
+        resolve=_resolve_projection_settings,
+        settings_keywords=(
+            "formulation",
+            "angles",
+            "on_uncovered",
+            "on_low_confidence",
+            "settings",
+            "profile",
+        ),
+        body=_project,
+        keywords=("angle_sets", "carry"),
+    ),
+}
 
 
 def save_run(
@@ -123,6 +177,19 @@ def save_run(
     """
     root = Path(project)
     manifest = read_project(root)[1]
+    stored = _run_name(manifest, name, overwrite=overwrite)
+    kind, frame = prepare_run(result)
+    runs = dict(manifest.runs)
+    with transaction(root) as txn:
+        runs[stored] = stage_run(txn, stored, result, kind, frame)
+        txn.commit(manifest.model_copy(update={"runs": runs}))
+
+
+def _run_name(manifest: Manifest, name: str, *, overwrite: bool) -> str:
+    """Return the name a run is saved under, once the name rule and ``overwrite`` allow it.
+
+    A run of the same name after case-folding is replaced under the name it was saved under.
+    """
     check_name(name, what="run")
     existing = existing_name(name, manifest.runs)
     if existing is not None and not overwrite:
@@ -130,12 +197,7 @@ def save_run(
         if existing != name:
             msg += f", which is the same name as {name!r}"
         raise RunExistsError(msg, hint="pass overwrite=True to replace it")
-    run = name if existing is None else existing
-    kind, frame = prepare_run(result)
-    runs = dict(manifest.runs)
-    with transaction(root) as txn:
-        runs[run] = stage_run(txn, run, result, kind, frame)
-        txn.commit(manifest.model_copy(update={"runs": runs}))
+    return name if existing is None else existing
 
 
 def prepare_run(result: Table | Coordinates | Survey) -> tuple[ResultKind, pd.DataFrame]:
@@ -350,6 +412,127 @@ def export_run(
     else:
         result = _table(stored, sidecar, frame)
     export(result, path, overwrite=overwrite)
+
+
+def run(
+    project: str | os.PathLike[str],
+    operation: str,
+    dataset: str,
+    *,
+    name: str | _Unset = _UNSET,
+    overwrite: bool = False,
+    **kwargs: Any,  # the operation's own keywords, forwarded to it
+) -> Coordinates:
+    """Run an operation on a project's dataset under the project's settings, and save it.
+
+    The dataset is opened again on every run, as ``open_dataset`` opens it: its raw file
+    checked against its hash and read under ``mapping.toml`` and ``settings.toml`` as they
+    now stand. The operation then runs as its public function runs on the survey
+    ``open_dataset`` returns, ``settings.toml`` ranked just above the profile and the
+    project's registered instruments looked up before the shipped ones: the coordinates of
+    ``run(p, "project", d)`` equal those of ``project(open_dataset(p, d))`` but for when
+    they were made and the origin's dataset, which is here the dataset's name in the
+    project. The result is saved as ``save_run`` saves it. No earlier run's file is read: a
+    run is a record, never an input.
+
+    The one operation is ``"project"``, which projects the survey as ``project()`` does.
+
+    Parameters
+    ----------
+    project : str or os.PathLike
+        The project folder.
+    operation : {"project"}
+        The operation to run.
+    dataset : str
+        The dataset's name; names equal after case-folding are the same name.
+    name : str, optional
+        The run's name, by ``save_run``'s name rule; left unset, ``"<dataset>-<operation>"``
+        with the dataset's name as the project holds it, such as ``"isd-project"``.
+    overwrite : bool, optional
+        Whether to replace a run of the same name; false by default.
+    **kwargs
+        The operation's own keywords: for ``"project"``, those of ``project()``
+        (``formulation``, ``angles``, ``on_uncovered``, ``on_low_confidence``,
+        ``angle_sets``, ``settings``, ``carry`` and ``profile``), which win over
+        ``settings.toml`` as they do there.
+
+    Returns
+    -------
+    Coordinates
+        The result, as saved; ``read_coordinates(project, name)`` rebuilds it.
+
+    Raises
+    ------
+    DataReferenceError
+        If ``operation`` is not one ``run`` runs (the message lists them), or the project
+        holds no dataset of that name (the message lists the datasets). Also as
+        ``project()`` raises it.
+    ProjectFormatError
+        If ``project`` is not a project, or the run's name breaks the name rule. Also as
+        ``open_dataset`` raises it.
+    RunExistsError
+        If the project holds a run of that name and ``overwrite`` is false.
+    TypeError
+        If a keyword is not one of the operation's, or as ``project()`` raises it.
+    DataIntegrityError, ProjectEntryExistsError, ScaleViolationError, CodingError
+        As ``open_dataset`` raises them.
+    DuplicateResponseIdError, MissingResponseIdError
+        As ``open_dataset`` raises them.
+    SettingsError, MappingError
+        As ``open_dataset`` and ``project()`` raise them.
+    ProfileConstraintError, FormulationError, UncoveredLanguageError, LowConfidenceLanguageError
+        As ``project()`` raises them.
+    OutputFileLockedError
+        As ``save_run`` raises it.
+
+    Warns
+    -----
+    MediumConfidenceLanguageWarning, EqualAnglesFallbackWarning
+        As ``project()`` warns them.
+
+    Notes
+    -----
+    The operation, the dataset, the run's name and ``overwrite`` are checked before the
+    dataset is opened, and nothing is written unless the result is saved.
+
+    References
+    ----------
+    Spec 6.18: ``run`` resolves the project's settings, calls the operation and saves the
+    result, under ``<dataset>-<operation>`` unless named; re-running uses the current
+    inputs and settings, an existing run's sidecar being a record, never an input. Spec
+    6.3.4: the project's ``settings.toml`` ranks just above the profile. Spec 6.10: an
+    origin segment's dataset is the project's dataset name.
+    """
+    driven = _OPERATIONS.get(operation)
+    if driven is None:
+        known = ", ".join(repr(known) for known in sorted(_OPERATIONS))
+        msg = f"run has no operation {operation!r}; it runs {known}"
+        raise DataReferenceError(msg)
+    # _project saves each dataset's status through this module, so it is imported on use.
+    from soundscapy.workspace._project import _dataset, open_dataset  # noqa: PLC0415
+
+    root = Path(project)
+    manifest = read_project(root)[1]
+    stored = _dataset(root, manifest, dataset)
+    wanted = f"{stored}-{operation}" if name is _UNSET else name
+    saved_as = _run_name(manifest, wanted, overwrite=overwrite)
+    survey = open_dataset(root, stored)
+    # Applied as the public function applies the context the opened survey carries.
+    context = survey.project_context
+    settings = {keyword: kwargs.pop(keyword, _UNSET) for keyword in driven.settings_keywords}
+    resolution = driven.resolve(
+        survey, **settings, project=None if context is None else context.settings
+    )
+    # The body is called here, not through a helper, so its warnings point at the caller.
+    result = driven.body(
+        survey,
+        resolution,
+        **dict.fromkeys(driven.keywords, _UNSET) | kwargs,
+        instruments=None if context is None else context.instruments,
+        dataset=stored,
+    )
+    save_run(root, saved_as, result, overwrite=overwrite)
+    return result
 
 
 def _check_labels(coordinates: Coordinates) -> None:

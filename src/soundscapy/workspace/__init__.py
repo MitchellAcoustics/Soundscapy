@@ -12,7 +12,7 @@ from soundscapy.workspace._project import (
     register_angle_set,
     register_circumplex,
 )
-from soundscapy.workspace._runs import export_run, read_coordinates, read_run, save_run
+from soundscapy.workspace._runs import export_run, read_coordinates, read_run, run, save_run
 from soundscapy.workspace._settings import save_settings
 
 __all__ = [
@@ -28,6 +28,7 @@ __all__ = [
     "read_run",
     "register_angle_set",
     "register_circumplex",
+    "run",
     "save_run",
     "save_settings",
 ]
