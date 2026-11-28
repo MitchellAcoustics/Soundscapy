@@ -367,6 +367,67 @@ def test_attach_a_joined_table_adds_its_columns_by_id(isd_survey, joined_cities,
     assert "1552 of 1552" in message
 
 
+def test_attach_a_table_leaves_frame_rows_it_lacks_null(isd_survey, caplog):
+    locations = sorted(set(isd_survey.ids["location"].tolist()))
+    table = pd.DataFrame({"LocationID": locations, "city": [f"city of {n}" for n in locations]})
+    later = isd_survey.select(np.arange(isd_survey.n()) >= 10)
+    joined = join_context(later, table, "location")
+    with caplog.at_level(logging.INFO, logger="soundscapy"):
+        out = attach(isd_survey.data, joined)
+    lacking = [True] * 10 + [False] * 1542
+    assert out["ssp_LocationID"].isna().tolist() == lacking
+    assert out["ssp_city"].isna().tolist() == lacking
+    frame_locations = isd_survey.data["LocationID"].tolist()[10:]
+    assert out["ssp_LocationID"].tolist()[10:] == frame_locations
+    assert out["ssp_city"].tolist()[10:] == [f"city of {n}" for n in frame_locations]
+    # Every one of the Table's responses found a frame row, so the line is INFO.
+    assert "1542 of 1552 frame rows matched" in _attach_log(caplog, logging.INFO)
+
+
+def test_attach_a_table_adds_bool_and_int_columns_as_nullable(isd_survey):
+    # Left to a numpy reindex, the frame row the Table lacks would make "slept_well" an
+    # object column of True, False and NaN, and "n_visits" float64.
+    frame = pd.DataFrame(
+        {
+            "response_id": isd_survey.response_id[:3],
+            "slept_well": [True, False, True],
+            "n_visits": [1, 4, 2],
+        }
+    )
+    table = Table(
+        frame=frame,
+        name="diary",
+        settings=ContextJoinSettings(level="location"),
+        provenance=isd_survey.provenance,
+    )
+    out = attach(isd_survey.data.iloc[:4], table)
+    assert str(out["ssp_slept_well"].dtype) == "boolean"
+    assert str(out["ssp_n_visits"].dtype) == "Int64"
+    assert out["ssp_slept_well"].isna().tolist() == [False, False, False, True]
+    assert out["ssp_slept_well"].tolist()[:3] == [True, False, True]
+    assert out["ssp_n_visits"].tolist()[:3] == [1, 4, 2]
+
+
+def test_attach_a_table_without_response_ids_raises(isd_survey):
+    sites = pd.DataFrame({"LocationID": list(CITIES), "city": list(CITIES.values())})
+    table = Table(
+        frame=sites,
+        name="sites",
+        settings=ContextJoinSettings(level="location"),
+        provenance=isd_survey.provenance,
+    )
+    with pytest.raises(AlignmentError, match=re.escape("per-response Table")) as info:
+        attach(isd_survey.data, table)
+    assert "'sites'" in str(info.value)
+
+
+def test_attach_refuses_a_result_that_is_neither_coordinates_nor_a_table(isd_survey):
+    # Typed Any: passing an unsupported result is the point of the test.
+    survey: Any = isd_survey
+    with pytest.raises(TypeError, match=re.escape("got Survey")):
+        attach(isd_survey.data, survey)
+
+
 def test_attach_a_table_never_overwrites(isd_survey, joined_cities):
     with pytest.raises(ColumnCollisionError, match="ssp_city"):
         attach(isd_survey.data.assign(ssp_city="x"), joined_cities)

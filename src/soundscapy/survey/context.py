@@ -23,6 +23,7 @@ from soundscapy.errors import (
     EncodingError,
     FileFormatError,
     MappingError,
+    MissingResponseIdError,
     _plural,
     _shown,
 )
@@ -40,12 +41,16 @@ __all__ = ["RESPONSE_ID", "ContextJoinSettings", "join_context"]
 RESPONSE_ID: Final = "response_id"
 """The column of a per-response ``Table`` that holds each row's response id."""
 
-# The provenance keys ``attach()`` aligns a result by, copied from the joined record.
-_ID_PROVENANCE: Final = (
+# The provenance keys copied from the joined record, which every survey-derived result
+# carries: the response id rule ``attach()`` aligns a result by, the resolved read options
+# and the quality rules skipped.
+_CARRIED: Final = (
     "response_id_source",
+    "read",
     "id_columns",
     "response_id_columns",
     "response_key_blank_ok",
+    "quality_skipped",
 )
 _UTF8_HINT: Final = (
     "re-save the table as UTF-8 text (in Excel: Save As, CSV UTF-8); join_context reads UTF-8 only"
@@ -78,16 +83,20 @@ def join_context(
     integer's text (``1.0`` as ``"1"``), since pandas stores an integer column holding a
     null as float. The result has one row per response of ``data``, in ``data``'s order:
     ``response_id``, the response's key under the key column's name, then the table's
-    other columns. A response whose key is not in the table gets nulls in those columns,
-    as a pandas left merge gives them: a nullable column holds ``pd.NA``, an integer
-    column becomes float64 with NaN and a boolean column object with NaN. A note on the
-    result counts the keys and rows left unmatched. One INFO line on the
-    ``soundscapy`` logger gives the level and the matched and unmatched counts.
+    other columns. A response whose key is not in the table, or is blank, gets nulls in
+    those columns. The table's numpy boolean and integer columns come out as pandas'
+    nullable ``"boolean"`` and ``"Int64"`` dtypes whether or not any response is
+    unmatched, so a null is ``pd.NA``, integers stay exact and the result can be saved to
+    parquet; every other column keeps its dtype, with NaN in a float64 column. Notes on
+    the result count the keys not in the table with their rows, and apart from them the
+    rows with a blank key. One INFO line on the ``soundscapy`` logger gives the level and
+    the matched and unmatched counts.
 
     The result records ``ContextJoinSettings(level=level)`` as its settings and the
     table's hash under ``provenance["input_hashes"]["table"]``: the file's hash for a
     path, ``frame_hash()`` for a frame. It carries ``data``'s response id rule, so
-    ``attach()`` can add its columns to the user's frame.
+    ``attach()`` can add its columns to the user's frame, and its read options and skipped
+    quality rules (``provenance["read"]`` and ``provenance["quality_skipped"]``).
 
     Parameters
     ----------
@@ -126,6 +135,10 @@ def join_context(
         frame's columns share a name.
     DuplicateResponseIdError
         If a key names more than one row of the table; the message names the key.
+    MissingResponseIdError
+        If a row of the table has a blank or null key; the message names the row: in a
+        file by its record number, the header being row 1, and in a frame by its index
+        label.
 
     References
     ----------
@@ -135,26 +148,16 @@ def join_context(
     settings = validate(ContextJoinSettings, {"level": level}, context="invalid join_context")
     role = settings.level
     response_ids, keys, key_column = _data_keys(data, role)
-    frame, table_hash = _read_table(table)
+    frame, row_names, table_hash = _read_table(table)
     _check_columns(frame, key_column, role)
-    rows = _table_rows(frame, key_column, keys, role)
+    rows = _table_rows(frame, key_column, keys, role, row_names)
     # -1 is not a label of the table's fresh RangeIndex, so reindexing gives a null row.
-    others = frame.drop(columns=key_column).reset_index(drop=True).reindex(rows)
+    others = _nullable_dtypes(frame.drop(columns=key_column)).reset_index(drop=True).reindex(rows)
     joined = new_frame({RESPONSE_ID: response_ids, key_column: keys})
     joined = joined.join(others.reset_index(drop=True))
-    unmatched = rows < 0
-    n_rows, n_unmatched = len(rows), int(unmatched.sum())
-    missing = sorted(set(keys[unmatched].tolist()))
-    summary = f"join_context: {role} table; {n_rows - n_unmatched} of {n_rows} rows matched"
-    notes: tuple[str, ...] = ()
-    if missing:
-        lost = f"{len(missing)} {role} {_plural(len(missing), 'key')}"
-        shown = _shown([repr(key) for key in missing])
-        rows_text = f"{n_unmatched} {_plural(n_unmatched, 'row')}"
-        notes = (f"{lost} not in the table ({shown}): {rows_text} hold nulls in its columns",)
-        summary += f", {n_unmatched} unmatched ({lost} not in the table)"
-    logger.info("%s", summary)
-    carried: dict[str, Any] = {key: data.provenance[key] for key in _ID_PROVENANCE}
+    notes, summary = _unmatched(keys, rows, role)
+    logger.info("join_context: %s table; %s", role, summary)
+    carried: dict[str, Any] = {key: data.provenance[key] for key in _CARRIED}
     provenance = envelope(
         operation="join_context",
         settings=settings,
@@ -189,11 +192,17 @@ def _data_keys(
     return response_ids, keys, column
 
 
-def _read_table(table: object) -> tuple[pd.DataFrame, str]:
-    """Return the table as a frame, with its hash: the file's for a path, else the frame's."""
+def _read_table(table: object) -> tuple[pd.DataFrame, list[str], str]:
+    """Return the table as a frame, each row's name for messages, and the table's hash.
+
+    A file's row is named by its record number, the header being row 1, as ``read_survey()``
+    counts, and its hash is the file's; a frame's row by its index label, and its hash is
+    ``frame_hash()``.
+    """
     if not isinstance(table, str | os.PathLike):
         frame = require_frame(table)
-        return frame, frame_hash(frame)
+        names = [f"index label {label!r}" for label in frame.index.tolist()]
+        return frame, names, frame_hash(frame)
     path = Path(table)
     try:
         options = _resolve(ReadOptions(), path)
@@ -203,7 +212,8 @@ def _read_table(table: object) -> tuple[pd.DataFrame, str]:
         text = read_text_table(path, encoding=options.encoding, delimiter=options.delimiter)
     except EncodingError as err:
         raise EncodingError(str(err), hint=_UTF8_HINT) from err
-    return text.frame, hash_file(path)
+    names = [f"row {number}" for number in text.row_numbers.tolist()]
+    return text.frame, names, hash_file(path)
 
 
 def _check_columns(frame: pd.DataFrame, key_column: str, role: str) -> None:
@@ -220,11 +230,41 @@ def _check_columns(frame: pd.DataFrame, key_column: str, role: str) -> None:
         raise ColumnCollisionError(msg, hint="rename them in the table")
 
 
+def _nullable_dtypes(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return ``frame`` with its numpy boolean and integer columns in nullable dtypes.
+
+    Reindexing with a row that is not there turns a numpy boolean column into object
+    (``True``, ``False`` and NaN), which ``write_parquet()`` refuses, and an integer column
+    into float64, which cannot hold every integer exactly. pandas' ``"boolean"`` and
+    ``"Int64"`` hold ``pd.NA`` instead. The columns are cast whether or not a row turns out
+    to be missing, so their dtype does not depend on the data.
+    """
+    nullable = {
+        name: "boolean" if dtype.kind == "b" else "Int64"
+        for name, dtype in frame.dtypes.items()
+        if isinstance(dtype, np.dtype) and dtype.kind in "biu"
+    }
+    return frame.astype(nullable)
+
+
 def _table_rows(
-    frame: pd.DataFrame, key_column: str, keys: NDArray[np.object_], role: str
+    frame: pd.DataFrame,
+    key_column: str,
+    keys: NDArray[np.object_],
+    role: str,
+    row_names: list[str],
 ) -> NDArray[np.intp]:
-    """Return, per response, the table row holding its key, or -1 when none does."""
+    """Return, per response, the table row holding its key, or -1 when none does.
+
+    A table row with a blank or null key is refused, so a response whose key is blank
+    matches no row.
+    """
     table_keys = _id_text(frame, key_column).tolist()
+    keyless = [name for name, key in zip(row_names, table_keys, strict=True) if not key]
+    if keyless:
+        msg = f"the {role} table's key column {key_column!r} is blank at {_shown(keyless)}"
+        hint = f"fill in each row's {role}, or drop the rows that have none"
+        raise MissingResponseIdError(msg, hint=hint)
 
     def describe(repeated: list[tuple[str, list[int]]]) -> str:
         shown = _shown([repr(key) for key, _ in repeated])
@@ -241,3 +281,35 @@ def _table_rows(
     )
     where = {key: row for row, key in enumerate(table_keys)}
     return np.array([where.get(key, -1) for key in keys.tolist()], dtype=np.intp)
+
+
+def _unmatched(
+    keys: NDArray[np.object_], rows: NDArray[np.intp], role: str
+) -> tuple[tuple[str, ...], str]:
+    """Return the notes on the responses left unmatched, and the log line's counts.
+
+    A response whose key is not in the table and one with no key at all are counted apart:
+    the first is a gap in the table, the second a gap in the survey.
+    """
+    no_key = np.array([not key for key in keys.tolist()], dtype=np.bool_)
+    absent = (rows < 0) & ~no_key
+    n_rows, n_no_key, n_absent = len(rows), int(no_key.sum()), int(absent.sum())
+    n_unmatched = n_no_key + n_absent
+    summary = f"{n_rows - n_unmatched} of {n_rows} rows matched"
+    notes: list[str] = []
+    reasons: list[str] = []
+    if n_absent:
+        missing = sorted(set(keys[absent].tolist()))
+        lost = f"{len(missing)} {role} {_plural(len(missing), 'key')}"
+        shown = _shown([repr(key) for key in missing])
+        rows_text = f"{n_absent} {_plural(n_absent, 'row')}"
+        notes.append(f"{lost} not in the table ({shown}): {rows_text} hold nulls in its columns")
+        reasons.append(f"{lost} not in the table")
+    if n_no_key:
+        verb = "has" if n_no_key == 1 else "have"
+        keyless = f"{n_no_key} {_plural(n_no_key, 'row')} {verb} no {role} key"
+        notes.append(f"{keyless}, so the table's columns are null there")
+        reasons.append(keyless)
+    if reasons:
+        summary += f", {n_unmatched} unmatched ({'; '.join(reasons)})"
+    return tuple(notes), summary

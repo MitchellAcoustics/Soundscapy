@@ -32,6 +32,7 @@ from soundscapy._model import (
     axis_column,
     dump_json,
 )
+from soundscapy.distribution.coordinates import Coordinates
 from soundscapy.errors import (
     AlignmentError,
     ColumnCollisionError,
@@ -43,7 +44,7 @@ from soundscapy.errors import (
 )
 from soundscapy.provenance import canonical_json
 from soundscapy.survey._ids import _id_text, check_unique, join_id_parts
-from soundscapy.survey.context import RESPONSE_ID
+from soundscapy.survey.context import RESPONSE_ID, _nullable_dtypes
 from soundscapy.tables import Table
 from soundscapy.workspace._records import plain_json, result_frame, run_sidecar, sidecar_text
 
@@ -54,7 +55,6 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from openpyxl import Workbook
 
-    from soundscapy.distribution.coordinates import Coordinates
     from soundscapy.survey.read import Survey
     from soundscapy.workspace._records import Result
 
@@ -117,20 +117,22 @@ def attach(frame: pd.DataFrame, result: Coordinates | Table) -> pd.DataFrame:
         response are null in every added column. From a ``Coordinates``: NaN in the
         coordinate and text columns, and ``pd.NA`` in ``ssp_included``, a nullable
         ``"boolean"`` column, so ``frame[frame["ssp_included"]]`` still selects the
-        included responses. From a ``Table``, a column keeps its dtype when every frame row
-        matches; otherwise its nulls are as a pandas left merge gives them: ``pd.NA`` in a
-        nullable column, while an integer column becomes float64 with NaN and a boolean
-        column object with NaN.
+        included responses. From a ``Table``, a numpy boolean or integer column is added as
+        pandas' nullable ``"boolean"`` or ``"Int64"`` dtype whether or not every frame row
+        matches, so a null is ``pd.NA`` and integers stay exact; every other column keeps
+        its dtype, with NaN in a float64 column.
 
     Raises
     ------
     TypeError
-        If ``frame`` is not a pandas ``DataFrame``.
+        If ``frame`` is not a pandas ``DataFrame``, or ``result`` is neither a
+        ``Coordinates`` nor a ``Table``.
     AlignmentError
-        If an id column is missing from the frame, the frame's ids are not unique, no
-        frame row matches (the hint names the re-reading remedy above), the frame's row
-        count differs from the survey's when aligning by position, or the result records
-        no known id source.
+        If ``result`` is a ``Table`` without a ``response_id`` column, since ``attach``
+        needs a per-response table. Also if an id column is missing from the frame, the
+        frame's ids are not unique, no frame row matches (the hint names the re-reading
+        remedy above), the frame's row count differs from the survey's when aligning by
+        position, or the result records no known id source.
     ColumnCollisionError
         If an added column's name is already in the frame; ``attach`` never overwrites.
 
@@ -142,9 +144,17 @@ def attach(frame: pd.DataFrame, result: Coordinates | Table) -> pd.DataFrame:
     frame = require_frame(frame)
     n_rows = len(frame)
     if isinstance(result, Table):
+        if RESPONSE_ID not in result.frame.columns:
+            msg = f"attach needs a per-response Table, one with a {RESPONSE_ID!r} column; "
+            msg += f"the Table {result.name!r} has the columns {list(result.frame.columns)}"
+            raise AlignmentError(msg)
         response_ids = column_text(result.frame, RESPONSE_ID)
-    else:
+    elif isinstance(result, Coordinates):
         response_ids = result.labels[COL_RESPONSE_ID]
+    else:
+        msg = "attach adds the columns of a Coordinates or a per-response Table, "
+        msg += f"got {type(result).__name__}"
+        raise TypeError(msg)
     n_result = len(response_ids)
     source = result.provenance.get("response_id_source")
     if source == "row":
@@ -197,7 +207,7 @@ def _with_table_columns(
         msg = f"columns {clashes} are already in the frame; rename or drop them first"
         raise ColumnCollisionError(msg)
     # -1 is not a label of the table's fresh RangeIndex, so reindexing gives a null row.
-    gathered = table[list(names.values())].reset_index(drop=True).reindex(rows)
+    gathered = _nullable_dtypes(table[list(names.values())]).reset_index(drop=True).reindex(rows)
     # Arrays, not series, so nothing aligns on an index: the rows are already in order.
     return frame.assign(**{added: gathered[name].array for added, name in names.items()})
 

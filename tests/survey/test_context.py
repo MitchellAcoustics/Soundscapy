@@ -16,6 +16,7 @@ from soundscapy.errors import (
     EncodingError,
     FileFormatError,
     MappingError,
+    MissingResponseIdError,
     SettingsError,
 )
 from soundscapy.projection.project import project
@@ -24,12 +25,21 @@ from soundscapy.survey.context import ContextJoinSettings, join_context
 from soundscapy.survey.mapping import SurveyMapping
 from soundscapy.survey.read import read_survey
 from soundscapy.tables import Table
+from soundscapy.workspace import export
 from tests._helpers import COMPLETE, COMPLETE_B, LABELS, raw_mapping, write_csv
 
 # Two of the subset's fifteen locations, with their response counts in the subset.
 CITIES = {"SanMarco": "Venice", "TateModern": "London"}
 N_SAN_MARCO, N_TATE_MODERN, N_SUBSET = 99, 153, 1552
-ID_KEYS = ("response_id_source", "id_columns", "response_id_columns", "response_key_blank_ok")
+# The provenance keys a survey-derived result carries from its survey (spec 6.3.6).
+CARRIED_KEYS = (
+    "response_id_source",
+    "read",
+    "id_columns",
+    "response_id_columns",
+    "response_key_blank_ok",
+    "quality_skipped",
+)
 
 
 def _mapping(ids: dict) -> SurveyMapping:
@@ -83,7 +93,7 @@ def test_the_join_on_coordinates_gives_the_same_frame(isd_survey, isd_coords):
     from_coords = join_context(isd_coords, table, "location")
     from_survey = join_context(isd_survey, table, "location")
     pd.testing.assert_frame_equal(from_coords.frame, from_survey.frame)
-    for key in ID_KEYS:
+    for key in CARRIED_KEYS:
         assert from_coords.provenance[key] == isd_coords.provenance[key], key
 
 
@@ -107,6 +117,26 @@ def test_a_key_absent_from_the_table_gives_nulls_and_a_note(isd_survey, caplog):
     assert f"{n_matched} of {N_SUBSET} rows matched" in message
     assert f"{n_unmatched} unmatched" in message
     assert "13 location keys" in message
+
+
+def test_bool_and_int_columns_hold_na_for_an_unmatched_key_and_export(isd_survey, tmp_path):
+    # Left to a numpy reindex, the unmatched rows would make "busy" an object column of
+    # True, False and NaN, which a parquet export refuses, and "n_benches" float64.
+    table = pd.DataFrame({"LocationID": list(CITIES), "busy": [True, False], "n_benches": [3, 7]})
+    joined = join_context(isd_survey, table, "location")
+    frame = joined.frame
+    assert str(frame["busy"].dtype) == "boolean"
+    assert str(frame["n_benches"].dtype) == "Int64"
+    locations = isd_survey.ids["location"].tolist()
+    unmatched = [name not in CITIES for name in locations]
+    assert frame["busy"].isna().tolist() == unmatched
+    assert frame["n_benches"].isna().tolist() == unmatched
+    busy, benches = {"SanMarco": True, "TateModern": False}, {"SanMarco": 3, "TateModern": 7}
+    assert frame["busy"].dropna().tolist() == [busy[n] for n in locations if n in CITIES]
+    assert frame["n_benches"].dropna().tolist() == [benches[n] for n in locations if n in CITIES]
+    path = tmp_path / "joined.parquet"
+    export(joined, path)
+    assert path.is_file()
 
 
 def test_a_duplicate_key_in_the_table_raises(isd_survey):
@@ -143,14 +173,53 @@ def test_a_table_holding_the_key_twice_raises(isd_survey):
         join_context(isd_survey, table, "location")
 
 
-def test_integer_keys_made_float_by_a_null_match_text_ids(location_only_survey, frame_lib):
-    # pandas stores an integer column holding a null as float64 (1 -> 1.0); the survey's
-    # CSV cells read "1" and "2".
-    table = frame_lib({"site": [2, 1, None], "area_m2": [20.0, 10.0, 30.0]})
+def test_integer_keys_stored_as_float_match_text_ids(location_only_survey, frame_lib):
+    # pandas stores an integer column that held a null as float64 (1 -> 1.0), and keeps it
+    # so once the null's row is dropped; the survey's CSV cells read "1" and "2".
+    table = frame_lib({"site": [2.0, 1.0], "area_m2": [20.0, 10.0]})
     joined = join_context(location_only_survey, table, "location")
     assert joined.frame["site"].tolist() == ["1", "2", "1"]
     assert joined.frame["area_m2"].tolist() == [10.0, 20.0, 10.0]
     assert joined.notes == ()
+
+
+@pytest.mark.parametrize("sites", [["1", ""], ["1", "  "], ["1", None], [1.0, np.nan]])
+def test_a_table_row_without_a_key_raises_naming_its_index_label(location_only_survey, sites):
+    # Labels 7 and 8, so the message must give the frame's index label, not a position.
+    table = pd.DataFrame({"site": sites, "area_m2": [5.0, 7.0]}, index=[7, 8])
+    with pytest.raises(
+        MissingResponseIdError, match=re.escape("key column 'site' is blank at index label 8")
+    ):
+        join_context(location_only_survey, table, "location")
+
+
+def test_a_table_file_row_without_a_key_raises_naming_its_row(location_only_survey, tmp_path):
+    # The header is row 1, so the keyless record ",7" is row 3, as read_survey counts.
+    path = write_csv(tmp_path, "site,area_m2", "1,5", ",7", name="sites.csv")
+    with pytest.raises(
+        MissingResponseIdError, match=re.escape("key column 'site' is blank at row 3")
+    ):
+        join_context(location_only_survey, path, "location")
+
+
+@pytest.mark.parametrize("record", ["survey", "coordinates"])
+def test_a_response_without_a_key_is_unmatched_and_counted_apart(tmp_path, record, caplog):
+    header = ",".join(("ID", "site", *LABELS))
+    path = write_csv(tmp_path, header, f"a,1,{COMPLETE}", f"b,,{COMPLETE_B}", f"c,3,{COMPLETE}")
+    survey = read_survey(path, _mapping({"response": "ID", "location": "site"}))
+    data = survey if record == "survey" else project(survey)
+    table = pd.DataFrame({"site": ["1", "2"], "area_m2": [5.0, 7.0]})
+    with caplog.at_level(logging.INFO, logger="soundscapy"):
+        joined = join_context(data, table, "location")
+    assert joined.frame["site"].tolist() == ["1", "", "3"]
+    assert joined.frame["area_m2"].isna().tolist() == [False, True, True]
+    not_in_table, no_key = joined.notes
+    assert "1 location key not in the table ('3'): 1 row" in not_in_table
+    assert "1 row has no location key" in no_key
+    message = _join_log(caplog)
+    assert "1 of 3 rows matched, 2 unmatched" in message
+    assert "1 location key not in the table" in message
+    assert "1 row has no location key" in message
 
 
 def test_a_record_that_carries_no_id_roles_raises(isd_survey):
@@ -165,7 +234,7 @@ def test_settings_and_the_table_hash_are_recorded_for_a_frame(isd_survey):
     assert joined.provenance["operation"] == "join_context"
     assert joined.provenance["input_hashes"] == {"table": frame_hash(table)}
     assert joined.provenance["input_hash"] == isd_survey.provenance["input_hash"]
-    for key in ID_KEYS:
+    for key in CARRIED_KEYS:
         assert joined.provenance[key] == isd_survey.provenance[key], key
 
 
