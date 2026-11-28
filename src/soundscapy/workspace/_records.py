@@ -1,0 +1,273 @@
+"""The records the workspace writes beside a saved table: the JSON sidecar and its builders.
+
+A saved result is one table (``result_frame``) and one sidecar (``RunSidecar``). The sidecar
+is the authoritative record: it holds the settings, provenance and notes, each column's kind,
+the frame's hash and, for coordinates, everything else ``Coordinates`` needs to be rebuilt.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
+
+from pydantic import JsonValue, StrictStr
+
+from soundscapy._frames import ColumnKind, frame_hash, new_frame
+from soundscapy._model import COL_RESPONSE_ID, FrozenModel, axis_column, dump_json
+from soundscapy.distribution.coordinates import Coordinates, OriginSegment
+from soundscapy.instrument import Circumplex
+from soundscapy.provenance import canonical_json
+from soundscapy.survey.read import Survey
+from soundscapy.tables import Table
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
+
+    import pandas as pd
+
+    from soundscapy.provenance import JSONValue
+
+__all__ = [
+    "SIDECAR_FORMAT",
+    "CoordinatesRecord",
+    "Result",
+    "ResultKind",
+    "RunSidecar",
+    "plain_json",
+    "result_frame",
+    "result_kind",
+    "run_sidecar",
+    "sidecar_text",
+]
+
+Result: TypeAlias = Table | Coordinates | Survey
+"""A result that can be saved or exported."""
+
+ResultKind = Literal["coordinates", "table", "status"]
+"""What a saved table holds: projected coordinates, a ``Table``, or a survey's status."""
+
+SIDECAR_FORMAT: Final = 1
+"""The version of the sidecar layout that ``RunSidecar`` describes."""
+
+
+class CoordinatesRecord(FrozenModel):
+    """What a coordinates sidecar adds to the saved table, so ``Coordinates`` can be rebuilt.
+
+    Attributes
+    ----------
+    circumplex : Circumplex
+        The instrument the coordinates were projected onto, in full.
+    origin : tuple of OriginSegment
+        Where the rows came from, in row order.
+    labels : tuple of str
+        The label columns of the saved table, in the order of ``Coordinates.labels``.
+    axes : tuple of (str, str)
+        The columns holding the x and the y coordinate, for example
+        ``("ssp_ISOPleasant", "ssp_ISOEventful")``.
+    """
+
+    circumplex: Circumplex
+    origin: tuple[OriginSegment, ...]
+    labels: tuple[StrictStr, ...]
+    axes: tuple[StrictStr, StrictStr]
+
+
+class RunSidecar(FrozenModel):
+    """The JSON sidecar of a saved table: everything needed to read the table back.
+
+    Attributes
+    ----------
+    format : {1}
+        The sidecar layout's version.
+    kind : {"coordinates", "table", "status"}
+        What the table holds.
+    operation : str
+        The operation that made the result, as ``provenance["operation"]`` names it.
+    name : str
+        The result's name.
+    settings : dict
+        The operation's settings in their file form; the operation's settings model
+        validates them back.
+    provenance : dict
+        The provenance envelope as JSON values.
+    notes : tuple of str
+        The result's notes; empty for coordinates and a survey's status.
+    columns : tuple of PlainColumn, CategoryColumn or DatetimeColumn
+        Each column's name and kind, in column order.
+    frame_hash : str
+        The ``h1`` hash of the table, as ``frame_hash`` computes it.
+    coordinates : CoordinatesRecord or None
+        For ``kind = "coordinates"``, the circumplex, origin, label and axis columns;
+        ``None`` for any other kind.
+    """
+
+    format: Literal[1]
+    kind: ResultKind
+    operation: StrictStr
+    name: StrictStr
+    settings: dict[str, JsonValue]
+    provenance: dict[str, JsonValue]
+    notes: tuple[StrictStr, ...]
+    columns: tuple[ColumnKind, ...]
+    frame_hash: StrictStr
+    coordinates: CoordinatesRecord | None
+
+
+def result_kind(result: object) -> ResultKind:
+    """Return what a result's saved table holds.
+
+    Parameters
+    ----------
+    result : Table, Coordinates or Survey
+        The result.
+
+    Returns
+    -------
+    {"coordinates", "table", "status"}
+        ``"status"`` for a ``Survey``, whose saved table is its status.
+
+    Raises
+    ------
+    TypeError
+        If ``result`` is none of these.
+    """
+    if isinstance(result, Coordinates):
+        return "coordinates"
+    if isinstance(result, Survey):
+        return "status"
+    if isinstance(result, Table):
+        return "table"
+    raise _not_a_result(result)
+
+
+def _not_a_result(value: object) -> TypeError:
+    return TypeError(f"expected a Table, Coordinates or Survey, got {type(value).__name__}")
+
+
+def result_frame(result: Result) -> pd.DataFrame:
+    """Return the table a result is saved and exported as.
+
+    Parameters
+    ----------
+    result : Table, Coordinates or Survey
+        The result.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A ``Table``'s frame itself (not a copy); a ``Coordinates``' ``to_frame()``; for a
+        ``Survey``, its status: ``ssp_response_id``, ``ssp_included``, ``ssp_reasons`` and
+        ``ssp_flags``.
+
+    Raises
+    ------
+    TypeError
+        If ``result`` is not a ``Table``, ``Coordinates`` or ``Survey``.
+    """
+    if isinstance(result, Coordinates):
+        return result.to_frame()
+    if isinstance(result, Survey):
+        return new_frame({COL_RESPONSE_ID: result.response_id, **result.status.label_arrays()})
+    if isinstance(result, Table):
+        return result.frame
+    raise _not_a_result(result)
+
+
+def plain_json(value: object) -> Any:  # noqa: ANN401  # any JSON value, as json.loads returns it
+    """Return a JSON value with every sequence as a list, checked as ``canonical_json`` does.
+
+    Parameters
+    ----------
+    value : object
+        A JSON value; tuples count as lists.
+
+    Returns
+    -------
+    object
+        The same value built from ``dict``, ``list``, ``str``, ``int``, ``float``, ``bool``
+        and ``None``.
+
+    Raises
+    ------
+    ValueError
+        If a float is not finite; the message names its path.
+    TypeError
+        If a mapping key is not text or a value is not a JSON value; the message names its
+        path.
+    """
+    # canonical_json checks the value at run time, which is what the cast relies on.
+    return json.loads(canonical_json(cast("JSONValue", value)))
+
+
+def run_sidecar(
+    result: Result, frame: pd.DataFrame, columns: Sequence[ColumnKind], *, name: str
+) -> RunSidecar:
+    """Build the sidecar of a result's saved table.
+
+    Parameters
+    ----------
+    result : Table, Coordinates or Survey
+        The result.
+    frame : pandas.DataFrame
+        The table written, ``result_frame(result)``; its hash is recorded.
+    columns : sequence of PlainColumn, CategoryColumn or DatetimeColumn
+        The column kinds ``write_parquet`` returned for ``frame``.
+    name : str
+        The name to record.
+
+    Returns
+    -------
+    RunSidecar
+        The sidecar; ``sidecar_text`` gives its file text.
+
+    Raises
+    ------
+    TypeError
+        If ``result`` is not a ``Table``, ``Coordinates`` or ``Survey``, or its provenance
+        holds a value that is not JSON.
+    ValueError
+        If the provenance records no operation as text, or holds a non-finite float.
+    """
+    kind = result_kind(result)
+    provenance = plain_json(result.provenance)
+    operation = provenance.get("operation")
+    if not isinstance(operation, str):
+        msg = f'the result\'s provenance["operation"] is not text: {operation!r}'
+        raise ValueError(msg)  # noqa: TRY004  # a malformed record, not a wrong argument type
+    record = None
+    if isinstance(result, Coordinates):
+        x_axis, y_axis = result.circumplex.axes
+        record = CoordinatesRecord(
+            circumplex=result.circumplex,
+            origin=result.origin,
+            labels=tuple(result.labels),
+            axes=(axis_column(x_axis.id), axis_column(y_axis.id)),
+        )
+    return RunSidecar(
+        format=SIDECAR_FORMAT,
+        kind=kind,
+        operation=operation,
+        name=name,
+        settings=dump_json(result.settings),
+        provenance=provenance,
+        notes=result.notes if isinstance(result, Table) else (),
+        columns=tuple(columns),
+        frame_hash=frame_hash(frame),
+        coordinates=record,
+    )
+
+
+def sidecar_text(sidecar: RunSidecar) -> str:
+    """Return a sidecar's file text: indented JSON, non-ASCII text kept, one final newline.
+
+    Parameters
+    ----------
+    sidecar : RunSidecar
+        The sidecar.
+
+    Returns
+    -------
+    str
+        The text; write it as UTF-8 with LF line ends on every platform.
+    """
+    return json.dumps(dump_json(sidecar), indent=2, ensure_ascii=False, allow_nan=False) + "\n"

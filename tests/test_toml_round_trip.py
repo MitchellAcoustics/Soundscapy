@@ -14,7 +14,7 @@ from hypothesis import strategies as st
 import soundscapy
 from soundscapy import _data
 from soundscapy._frames import CategoryColumn, DatetimeColumn, PlainColumn
-from soundscapy._model import Citation, FrozenModel, from_toml, to_toml
+from soundscapy._model import Citation, FrozenModel, dump_json, from_toml, to_toml
 from soundscapy.distribution.coordinates import OriginSegment
 from soundscapy.instrument import Scale, circumplex
 from soundscapy.instrument.angles import AngleSelection, AngleSet, AngleSetRef, LanguageAngles
@@ -34,6 +34,7 @@ from soundscapy.survey.mapping import (
 )
 from soundscapy.survey.quality import QualitySettings
 from soundscapy.survey.read import ImportSettings, ReadOptions, SourceRef
+from soundscapy.workspace._records import CoordinatesRecord, RunSidecar
 from tests._helpers import quality_settings
 
 _CITATION = Citation(
@@ -112,6 +113,24 @@ def _circumplex() -> Circumplex:
     )
 
 
+_ORIGIN = OriginSegment(
+    kind="survey",
+    dataset="subset-v1.0.csv",
+    n=1552,
+    input_hash="h1-sha256:" + "a" * 64,
+    mapping_hash="h1-sha256:" + "b" * 64,
+    effective_scale=_SCALE,
+    angle_sets=("equal",),
+    settings_hash="h1-sha256:" + "c" * 64,
+)
+_COORDINATES_RECORD = CoordinatesRecord(
+    circumplex=_circumplex(),
+    origin=(_ORIGIN, _ORIGIN.model_copy(update={"dataset": "second.csv", "n": 3})),
+    labels=("ssp_response_id", "ssp_included", "Ünïcode id"),
+    axes=("ssp_X", "ssp_Y"),
+)
+
+
 MODELS: list[FrozenModel] = [
     _CITATION,
     _SCALE,
@@ -177,19 +196,34 @@ MODELS: list[FrozenModel] = [
     ),
     ProfileRef(id="sal-2026", version="1", hash="h1-sha256:" + "d" * 64),
     ProjectionSettings(formulation="iso2019", angles=AngleSelection()),
-    OriginSegment(
-        kind="survey",
-        dataset="subset-v1.0.csv",
-        n=1552,
-        input_hash="h1-sha256:" + "a" * 64,
-        mapping_hash="h1-sha256:" + "b" * 64,
-        effective_scale=_SCALE,
-        angle_sets=("equal",),
-        settings_hash="h1-sha256:" + "c" * 64,
-    ),
+    _ORIGIN,
     PlainColumn(name="Ünïcode column", kind="Int64"),
     CategoryColumn(name="level", kind="category", categories=("low", "mid", "high"), ordered=True),
     DatetimeColumn(name="start", kind="datetime64", unit="ms", zone="Europe/London"),
+    _COORDINATES_RECORD,
+    RunSidecar(
+        format=1,
+        kind="coordinates",
+        operation="project",
+        name="isd-project",
+        settings=dump_json(ProjectionSettings(formulation="iso2019")),
+        provenance={
+            "operation": "project",
+            "data_refs": [{"kind": "circumplex", "name": "custom", "version": "2"}],
+            "read": {"format": "csv", "delimiter": ","},
+            "n": 3,
+            "share": 0.5,
+            "skipped": True,
+        },
+        notes=("Ünïcode note", "a second note"),
+        columns=(
+            PlainColumn(name="ssp_response_id", kind="text"),
+            CategoryColumn(name="level", kind="category", categories=("b", "a"), ordered=False),
+            DatetimeColumn(name="start", kind="datetime64", unit="us", zone=""),
+        ),
+        frame_hash="h1-sha256:" + "e" * 64,
+        coordinates=_COORDINATES_RECORD,
+    ),
 ]
 
 
