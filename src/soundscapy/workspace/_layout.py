@@ -1,0 +1,304 @@
+"""The names of a project folder's files and folders, and the rule every project name follows.
+
+This module alone spells a project file or folder name. Every path it builds is relative to
+the project folder, in POSIX form, so the same path names a file in the project, in a
+staging folder and in a message; join it to the project's path to reach the file.
+
+A project name (of a dataset, a run or a context table's level, and the name and version a
+registered file declares) becomes a folder or file name on macOS, Linux and Windows, so the
+rule is what all three accept: 1 to 64 ASCII letters, digits, ``.``, ``_`` or ``-``,
+starting with a letter or digit, not ending in ``.``, and not a Windows device name such as
+``con`` or ``com1``, alone or before a dot. Names equal after case-folding are the same
+name, since macOS and Windows file systems ignore case by default.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Final
+
+from soundscapy.errors import ProjectFormatError
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+__all__ = [
+    "ANGLE_SETS",
+    "CIRCUMPLEXES",
+    "DATASETS",
+    "FIGURES",
+    "FOLDERS",
+    "FROZEN_FOLDERS",
+    "GITATTRIBUTES",
+    "MANIFEST_FILE",
+    "PROJECT_FILE",
+    "RUNS",
+    "SETTINGS_FILE",
+    "STAGING",
+    "angle_set_file",
+    "check_name",
+    "circumplex_file",
+    "context_file",
+    "dataset_dir",
+    "dataset_file",
+    "existing_name",
+    "mapping_file",
+    "raw_file",
+    "run_dir",
+    "run_file",
+]
+
+PROJECT_FILE: Final = PurePosixPath("soundscapy-project.toml")
+"""The project file, whose presence and format mark a folder as a project."""
+SETTINGS_FILE: Final = PurePosixPath("settings.toml")
+"""The project's settings file, which the user may edit."""
+MANIFEST_FILE: Final = PurePosixPath("manifest.json")
+"""The manifest, the list of everything the project holds."""
+GITATTRIBUTES: Final = PurePosixPath(".gitattributes")
+"""The git attributes file that keeps git from rewriting the hash-checked files."""
+STAGING: Final = PurePosixPath(".staging")
+"""The folder where a change is written before it is moved into place."""
+
+ANGLE_SETS: Final = PurePosixPath("angle_sets")
+"""The folder of registered angle set files."""
+CIRCUMPLEXES: Final = PurePosixPath("circumplexes")
+"""The folder of registered circumplex files."""
+DATASETS: Final = PurePosixPath("datasets")
+"""The folder of datasets, one folder each."""
+FIGURES: Final = PurePosixPath("figures")
+"""The folder of saved figures."""
+RUNS: Final = PurePosixPath("runs")
+"""The folder of saved runs, one folder each."""
+
+FOLDERS: Final = (ANGLE_SETS, CIRCUMPLEXES, DATASETS, FIGURES, RUNS)
+"""The folders a new project starts with, empty."""
+FROZEN_FOLDERS: Final = (DATASETS, ANGLE_SETS, CIRCUMPLEXES)
+"""The folders holding files copied byte for byte and checked against their hashes."""
+
+_NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+# Windows reserves these names for devices, alone or followed by an extension.
+_DEVICES: Final = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"{port}{digit}" for port in ("com", "lpt") for digit in "0123456789"),
+    }
+)
+
+
+def check_name(name: str, *, what: str) -> str:
+    """Return a project name if it follows the name rule.
+
+    Parameters
+    ----------
+    name : str
+        The name.
+    what : str
+        What the name names, such as ``"dataset"``; it starts the message.
+
+    Returns
+    -------
+    str
+        ``name``, unchanged.
+
+    Raises
+    ------
+    ProjectFormatError
+        If ``name`` is not 1 to 64 ASCII letters, digits, ``.``, ``_`` or ``-`` starting
+        with a letter or digit, ends in ``.``, or is a Windows device name such as ``con``
+        or ``com1``, alone or before a dot (``nul.csv``).
+    """
+    if _NAME.fullmatch(name) is None:
+        reason = (
+            "a name is 1 to 64 ASCII letters, digits, '.', '_' or '-', starting with a "
+            "letter or digit"
+        )
+    elif name.endswith("."):
+        reason = "a name cannot end in '.', which Windows drops"
+    elif name.split(".", 1)[0].casefold() in _DEVICES:
+        reason = "Windows reserves it for a device"
+    else:
+        return name
+    msg = f"{what} name {name!r} is not allowed: {reason}"
+    raise ProjectFormatError(msg)
+
+
+def existing_name(name: str, names: Iterable[str]) -> str | None:
+    """Return the name among ``names`` that is the same name as ``name``, if any.
+
+    Parameters
+    ----------
+    name : str
+        The name looked for.
+    names : iterable of str
+        The names already in use.
+
+    Returns
+    -------
+    str or None
+        The first of ``names`` equal to ``name`` after case-folding (so ``"ISD"`` finds
+        ``"isd"``), or ``None``.
+    """
+    key = name.casefold()
+    return next((known for known in names if known.casefold() == key), None)
+
+
+def dataset_dir(dataset: str) -> PurePosixPath:
+    """Return a dataset's folder: ``datasets/<dataset>``.
+
+    Parameters
+    ----------
+    dataset : str
+        The dataset's name.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The folder, relative to the project folder.
+    """
+    return DATASETS / dataset
+
+
+def raw_file(dataset: str, file_name: str) -> PurePosixPath:
+    """Return a dataset's raw file: ``datasets/<dataset>/raw/<file_name>``.
+
+    Parameters
+    ----------
+    dataset : str
+        The dataset's name.
+    file_name : str
+        The name of the file the raw data was copied from.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The file, relative to the project folder.
+    """
+    return dataset_dir(dataset) / "raw" / file_name
+
+
+def dataset_file(dataset: str) -> PurePosixPath:
+    """Return a dataset's record: ``datasets/<dataset>/dataset.toml``.
+
+    Parameters
+    ----------
+    dataset : str
+        The dataset's name.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The file, relative to the project folder.
+    """
+    return dataset_dir(dataset) / "dataset.toml"
+
+
+def mapping_file(dataset: str) -> PurePosixPath:
+    """Return a dataset's mapping: ``datasets/<dataset>/mapping.toml``.
+
+    Parameters
+    ----------
+    dataset : str
+        The dataset's name.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The file, relative to the project folder.
+    """
+    return dataset_dir(dataset) / "mapping.toml"
+
+
+def context_file(dataset: str, level: str, suffix: str) -> PurePosixPath:
+    """Return a dataset's context table: ``datasets/<dataset>/context/<level><suffix>``.
+
+    Parameters
+    ----------
+    dataset : str
+        The dataset's name.
+    level : str
+        The table's level, such as ``"location"``.
+    suffix : str
+        The suffix of the file it was copied from, such as ``".csv"``.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The file, relative to the project folder.
+    """
+    return dataset_dir(dataset) / "context" / f"{level}{suffix}"
+
+
+def run_dir(run: str) -> PurePosixPath:
+    """Return a run's folder: ``runs/<run>``.
+
+    Parameters
+    ----------
+    run : str
+        The run's name.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The folder, relative to the project folder.
+    """
+    return RUNS / run
+
+
+def run_file(run: str, table: str, suffix: str) -> PurePosixPath:
+    """Return a file of a run: ``runs/<run>/<table><suffix>``.
+
+    Parameters
+    ----------
+    run : str
+        The run's name.
+    table : str
+        What the table holds, such as ``"coordinates"``.
+    suffix : str
+        The file's suffix: ``".parquet"``, ``".json"`` or ``".csv"``.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The file, relative to the project folder.
+    """
+    return run_dir(run) / f"{table}{suffix}"
+
+
+def angle_set_file(name: str, version: str) -> PurePosixPath:
+    """Return a registered angle set file: ``angle_sets/<name>/<version>.toml``.
+
+    Parameters
+    ----------
+    name : str
+        The name the file declares.
+    version : str
+        The version the file declares.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The file, relative to the project folder.
+    """
+    return ANGLE_SETS / name / f"{version}.toml"
+
+
+def circumplex_file(name: str, version: str) -> PurePosixPath:
+    """Return a registered circumplex file: ``circumplexes/<name>/<version>.toml``.
+
+    Parameters
+    ----------
+    name : str
+        The name the file declares.
+    version : str
+        The version the file declares.
+
+    Returns
+    -------
+    pathlib.PurePosixPath
+        The file, relative to the project folder.
+    """
+    return CIRCUMPLEXES / name / f"{version}.toml"

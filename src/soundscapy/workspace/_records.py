@@ -1,8 +1,10 @@
-"""The records the workspace writes beside a saved table: the JSON sidecar and its builders.
+"""The records the workspace writes: a project's file and manifest, and a table's sidecar.
 
-A saved result is one table (``result_frame``) and one sidecar (``RunSidecar``). The sidecar
-is the authoritative record: it holds the settings, provenance and notes, each column's kind,
-the frame's hash and, for coordinates, everything else ``Coordinates`` needs to be rebuilt.
+A project folder is recognised by its project file (``ProjectFile``), and what it holds is
+listed by its manifest (``Manifest``). A saved result is one table (``result_frame``) and one
+sidecar (``RunSidecar``). The sidecar is the authoritative record: it holds the settings,
+provenance and notes, each column's kind, the frame's hash and, for coordinates, everything
+else ``Coordinates`` needs to be rebuilt.
 """
 
 from __future__ import annotations
@@ -28,10 +30,16 @@ if TYPE_CHECKING:
     from soundscapy.provenance import JSONValue
 
 __all__ = [
+    "PROJECT_FORMAT",
     "SIDECAR_FORMAT",
     "CoordinatesRecord",
+    "DatasetEntry",
+    "Manifest",
+    "ProjectFile",
+    "RegisteredFile",
     "Result",
     "ResultKind",
+    "RunEntry",
     "RunSidecar",
     "plain_json",
     "result_frame",
@@ -48,6 +56,97 @@ ResultKind = Literal["coordinates", "table", "status"]
 
 SIDECAR_FORMAT: Final = 1
 """The version of the sidecar layout that ``RunSidecar`` describes."""
+
+PROJECT_FORMAT: Final = 1
+"""The version of the project folder layout that ``ProjectFile`` records."""
+
+
+class ProjectFile(FrozenModel):
+    """The project file, ``soundscapy-project.toml``: what marks a folder as a project.
+
+    Attributes
+    ----------
+    format : {1}
+        The version of the project folder layout.
+    created_utc : str
+        When the project was created, in UTC, as ``YYYY-MM-DDTHH:MM:SSZ``.
+    soundscapy_version : str
+        The soundscapy version that created it.
+    """
+
+    format: Literal[1]
+    created_utc: StrictStr
+    soundscapy_version: StrictStr
+
+
+class DatasetEntry(FrozenModel):
+    """A dataset as the manifest lists it: the hashes of its frozen files.
+
+    Attributes
+    ----------
+    raw_hash : str
+        The ``h1`` hash of the raw file's bytes.
+    context : dict of str to str
+        Each context table's level, mapped to the ``h1`` hash of its file's bytes.
+    """
+
+    raw_hash: StrictStr
+    context: dict[StrictStr, StrictStr]
+
+
+class RunEntry(FrozenModel):
+    """A saved run as the manifest lists it.
+
+    Attributes
+    ----------
+    frame_hash : str
+        The ``h1`` hash of the run's table, as ``frame_hash`` computes it and its sidecar
+        records it.
+    """
+
+    frame_hash: StrictStr
+
+
+class RegisteredFile(FrozenModel):
+    """A registered angle set or circumplex file as the manifest lists it.
+
+    Attributes
+    ----------
+    name : str
+        The name the file declares.
+    version : str
+        The version the file declares.
+    hash : str
+        The ``h1`` hash of the file's bytes.
+    """
+
+    name: StrictStr
+    version: StrictStr
+    hash: StrictStr
+
+
+class Manifest(FrozenModel):
+    """The manifest, ``manifest.json``: everything a project holds.
+
+    The manifest is written last by every change to a project, so it is the commit point:
+    a file or folder it does not list is not part of the project.
+
+    Attributes
+    ----------
+    datasets : dict of str to DatasetEntry
+        Each dataset's name, mapped to its entry.
+    runs : dict of str to RunEntry
+        Each saved run's name, mapped to its entry.
+    angle_sets : tuple of RegisteredFile
+        The registered angle set files.
+    circumplexes : tuple of RegisteredFile
+        The registered circumplex files.
+    """
+
+    datasets: dict[StrictStr, DatasetEntry]
+    runs: dict[StrictStr, RunEntry]
+    angle_sets: tuple[RegisteredFile, ...]
+    circumplexes: tuple[RegisteredFile, ...]
 
 
 class CoordinatesRecord(FrozenModel):

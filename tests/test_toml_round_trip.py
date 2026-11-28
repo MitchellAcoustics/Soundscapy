@@ -35,7 +35,15 @@ from soundscapy.survey.mapping import (
 )
 from soundscapy.survey.quality import QualitySettings
 from soundscapy.survey.read import ImportSettings, ReadOptions, SourceRef
-from soundscapy.workspace._records import CoordinatesRecord, RunSidecar
+from soundscapy.workspace._records import (
+    CoordinatesRecord,
+    DatasetEntry,
+    Manifest,
+    ProjectFile,
+    RegisteredFile,
+    RunEntry,
+    RunSidecar,
+)
 from tests._helpers import quality_settings
 
 _CITATION = Citation(
@@ -225,6 +233,30 @@ MODELS: list[FrozenModel] = [
         ),
         frame_hash="h1-sha256:" + "e" * 64,
         coordinates=_COORDINATES_RECORD,
+    ),
+    ProjectFile(format=1, created_utc="2026-11-28T09:30:00Z", soundscapy_version="0.9.0.dev1"),
+    DatasetEntry(raw_hash="h1-sha256:" + "f" * 64, context={"location": "h1-sha256:" + "0" * 64}),
+    RunEntry(frame_hash="h1-sha256:" + "1" * 64),
+    RegisteredFile(name="indoor-test", version="1", hash="h1-sha256:" + "2" * 64),
+    Manifest(
+        datasets={
+            "isd": DatasetEntry(
+                raw_hash="h1-sha256:" + "3" * 64,
+                context={"location": "h1-sha256:" + "4" * 64, "session": "h1-sha256:" + "5" * 64},
+            ),
+            "ISD.v2_b": DatasetEntry(raw_hash="h1-sha256:" + "6" * 64, context={}),
+        },
+        runs={
+            "isd-status": RunEntry(frame_hash="h1-sha256:" + "7" * 64),
+            "isd-project": RunEntry(frame_hash="h1-sha256:" + "8" * 64),
+        },
+        angle_sets=(
+            RegisteredFile(name="satp-local", version="1.5", hash="h1-sha256:" + "9" * 64),
+        ),
+        circumplexes=(
+            RegisteredFile(name="indoor-test", version="1", hash="h1-sha256:" + "a" * 64),
+            RegisteredFile(name="indoor-test", version="2", hash="h1-sha256:" + "b" * 64),
+        ),
     ),
 ]
 
