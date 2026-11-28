@@ -223,6 +223,19 @@ def _overwrite_the_footer(data: bytes) -> bytes:
     return data[:start] + b"\xff" * 16 + data[start + 16 :]
 
 
+def test_a_text_value_damaged_into_bytes_that_are_not_utf8_raises_naming_the_file(tmp_path):
+    # pyarrow writes no page checksums, so the file still reads; decoding the value fails.
+    path = tmp_path / "table.parquet"
+    columns = write_parquet(pd.DataFrame({"t": ["soundscape-marker"]}), path)
+    data = path.read_bytes()
+    assert b"soundscape-marker" in data  # stored as written, not compressed away
+    # The first copy is the stored value; later copies are the column statistics.
+    path.write_bytes(data.replace(b"soundscape-marker", b"soundscape\xffmarker", 1))
+    with pytest.raises(FileFormatError, match=re.escape(repr(str(path)))) as err:
+        read_parquet(path, columns)
+    assert "changed or damaged" in err.value.hint
+
+
 @pytest.mark.parametrize("damage", [_append_a_byte, _overwrite_the_footer])
 def test_reading_a_damaged_file_raises_a_file_format_error_naming_it(tmp_path, damage):
     path = tmp_path / "table.parquet"

@@ -781,22 +781,25 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    names = [column.name for column in columns]
+    # pyarrow raises ArrowInvalid when it finds no parquet footer and OSError when it
+    # cannot decode the footer it finds. It writes no page checksums, so a damaged value
+    # may read and only fail as text, when a name or a value is decoded (UnicodeDecodeError).
     with Path(path).open("rb") as source:  # a file object, as in write_parquet
         try:
             table = pq.read_table(source)
-        # pyarrow raises ArrowInvalid when it finds no parquet footer, and OSError when
-        # it cannot decode the footer it finds.
-        except (pa.ArrowInvalid, OSError) as err:
+            found = table.column_names
+            if found == names:
+                restored = {
+                    column.name: _restored(table.column(column.name), column) for column in columns
+                }
+        except (pa.ArrowInvalid, OSError, UnicodeDecodeError) as err:
             msg = f"{os.fspath(path)!r} is not a parquet file pyarrow can read: {err}"
             raise FileFormatError(msg, hint=_DAMAGED_HINT) from err
-    names = [column.name for column in columns]
-    if table.column_names != names:
-        msg = f"{os.fspath(path)!r} holds the columns {table.column_names}, not {names}"
+    if found != names:
+        msg = f"{os.fspath(path)!r} holds the columns {found}, not {names}"
         raise FileFormatError(msg)
-    return pd.DataFrame(
-        {column.name: _restored(table.column(column.name), column) for column in columns},
-        index=pd.RangeIndex(table.num_rows),
-    )
+    return pd.DataFrame(restored, index=pd.RangeIndex(table.num_rows))
 
 
 def numpy_column(frame: pd.DataFrame, column: ColumnKind) -> NDArray[Any]:
