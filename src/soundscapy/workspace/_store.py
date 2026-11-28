@@ -28,7 +28,7 @@ import shutil
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Final
 
-from soundscapy._model import dump_json, parse_toml, validate
+from soundscapy._model import M, dump_json, parse_toml, validate
 from soundscapy.errors import DataIntegrityError, OutputFileLockedError, ProjectFormatError
 from soundscapy.provenance import hash_bytes
 from soundscapy.workspace._io import replacing
@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 __all__ = [
     "Transaction",
     "read_checked",
+    "read_json",
     "read_project",
     "transaction",
     "write_manifest",
@@ -102,13 +103,39 @@ def _manifest(root: Path) -> Manifest:
     if not path.is_file():
         msg = f"the project has no manifest: {what} does not exist"
         raise ProjectFormatError(msg)
+    return read_json(path, Manifest, what=what)
+
+
+def read_json(path: Path, model: type[M], *, what: str) -> M:
+    """Read a JSON file the workspace wrote, such as the manifest, into its model.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        The file, which must exist.
+    model : type[FrozenModel]
+        The model its contents validate into.
+    what : str
+        What the file is, naming it, such as ``"manifest '/study/manifest.json'"``; it
+        starts the message.
+
+    Returns
+    -------
+    FrozenModel
+        An instance of ``model``.
+
+    Raises
+    ------
+    ProjectFormatError
+        If the file is not UTF-8 text, not valid JSON, or not a valid ``model``.
+    """
     text = _text(path, what)
     try:
         data = json.loads(text)
     except json.JSONDecodeError as err:
         msg = f"{what} is not valid JSON: {err}"
         raise ProjectFormatError(msg) from err
-    return validate(Manifest, data, error=ProjectFormatError, context=what)
+    return validate(model, data, error=ProjectFormatError, context=what)
 
 
 def _text(path: Path, what: str) -> str:

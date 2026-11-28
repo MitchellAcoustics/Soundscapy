@@ -1,0 +1,83 @@
+{
+  "format": 1,
+  "kind": "table",
+  "operation": "join_context",
+  "name": "location",
+  "settings": {
+    "level": "location"
+  },
+  "provenance": {
+    "created_utc": "2026-11-28T19:30:51Z",
+    "data_refs": [],
+    "hash_scheme": "h1",
+    "id_columns": {
+      "group": "GroupID",
+      "location": "LocationID",
+      "record": "RecordID",
+      "session": "SessionID"
+    },
+    "input_hash": "h1-sha256:5bd19f7909750eddd8812350300267e974638e35ababc92660816435538783fb",
+    "input_hashes": {
+      "table": "h1-sha256:50397785ad69189b52fb4ef5edb97235a48cc8c9bb7c150a4a86153cc794c8d6"
+    },
+    "libraries": {
+      "contourpy": "1.4.0",
+      "numpy": "2.5.4",
+      "pandas": "3.1.0",
+      "pyarrow": "26.0.1",
+      "pydantic": "2.14.2"
+    },
+    "mapping_hash": "h1-sha256:cf57e4ae1d1147c4d31107e8a08f3e1349c0b1e6e873bcec31c20f9a4cb5a672",
+    "operation": "join_context",
+    "platform": "macOS-26.6.2-arm64-arm-64bit-Mach-O",
+    "python_version": "3.13.8",
+    "quality_skipped": [
+      "no_consent",
+      "test_response",
+      "paper_input"
+    ],
+    "read": {
+      "delimiter": ",",
+      "encoding": "utf-8-sig",
+      "format": "csv"
+    },
+    "response_id_columns": [
+      "LocationID",
+      "SessionID",
+      "GroupID",
+      "RecordID"
+    ],
+    "response_id_source": "key",
+    "response_key_blank_ok": [],
+    "settings_hash": "h1-sha256:c5973dd13a1fe9dbc18cae90ba1e5362a74bffbe782cabf64888aff7d5fbb818",
+    "soundscapy_version": "1.0.0.dev0",
+    "upstream_run": ""
+  },
+  "notes": [
+    "1 location key not in the table ('EustonTap'): 1 row hold nulls in its columns"
+  ],
+  "columns": [
+    {
+      "name": "response_id",
+      "kind": "text"
+    },
+    {
+      "name": "LocationID",
+      "kind": "text"
+    },
+    {
+      "name": "city",
+      "kind": "text"
+    },
+    {
+      "name": "green_share",
+      "kind": "float64"
+    },
+    {
+      "name": "benches",
+      "kind": "Int64"
+    }
+  ],
+  "frame_hash": "h1-sha256:5fb3a1911b3d3b1635e091fc2289853325b17ea4e229a778e9b31bcbc5cd34eb",
+  "coordinates": null
+}

@@ -58,6 +58,7 @@ __all__ = [
     "float_column",
     "frame_hash",
     "new_frame",
+    "numpy_column",
     "read_parquet",
     "read_text_table",
     "readonly_copy",
@@ -758,6 +759,49 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
         {column.name: _restored(table.column(column.name), column) for column in columns},
         index=pd.RangeIndex(table.num_rows),
     )
+
+
+def numpy_column(frame: pd.DataFrame, column: ColumnKind) -> NDArray[Any]:
+    """Read a column of a frame ``read_parquet`` returned as the numpy array it was saved from.
+
+    A numpy array of bool, float64 or text is saved as one of three kinds, and reads back
+    as such an array again: ``"boolean"`` as numpy ``bool``, ``"float64"`` as ``float64``
+    with NaN for a null, and ``"text"`` as an object array of Python ``str`` with ``None``
+    for a null.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        A frame ``read_parquet`` returned.
+    column : PlainColumn, CategoryColumn or DatetimeColumn
+        The column's saved kind, as ``read_parquet`` was given it.
+
+    Returns
+    -------
+    numpy.ndarray
+        A new array with one entry per row.
+
+    Raises
+    ------
+    TypeError
+        If the column is of another kind: ``"Int64"`` (any integer array is saved so, and
+        its own dtype is not recorded), ``"category"`` or ``"datetime64"``. The message
+        names the column and its kind.
+    MappingError
+        If the column is not in the frame.
+    """
+    series = _column(frame, column.name)
+    if column.kind == "boolean":
+        return series.to_numpy(dtype=np.bool_)
+    if column.kind == "float64":
+        return _float_values(series)
+    if column.kind == "text":
+        out = np.empty(len(series), dtype=object)
+        out[:] = _texts(series)
+        return out
+    msg = f"column {column.name!r} was saved as {column.kind!r} values, which do not read back "
+    msg += "as the numpy array they were saved from; only bool, float64 and text arrays do"
+    raise TypeError(msg)
 
 
 def _hash_chunks(frame: pd.DataFrame) -> Iterator[bytes]:

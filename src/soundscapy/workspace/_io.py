@@ -56,9 +56,9 @@ if TYPE_CHECKING:
     from openpyxl import Workbook
 
     from soundscapy.survey.read import Survey
-    from soundscapy.workspace._records import Result
+    from soundscapy.workspace._records import Result, RunSidecar
 
-__all__ = ["attach", "export"]
+__all__ = ["attach", "export", "write_csv", "write_table"]
 
 _LABELS: Final = (COL_INCLUDED, COL_REASONS, COL_FLAGS, COL_LANGUAGE, COL_ANGLE_SET)
 # The columns of a per-response table that attach leaves out: the response id it aligns by,
@@ -348,16 +348,71 @@ def export(
     if not overwrite:
         _refuse_existing(target, sidecar if suffix == ".parquet" else None)
     if suffix == ".csv":
-        with replacing(target) as temp, temp.open("w", encoding="utf-8-sig", newline="") as out:
-            frame.to_csv(out, index=False, lineterminator="\n")
+        write_csv(frame, target)
     elif suffix == ".xlsx":
         _write_xlsx(result, frame, target)
     else:
         name = result.name if isinstance(result, Table) else target.stem
         with replacing_pair(target, sidecar) as (table_temp, sidecar_temp):
-            columns = write_parquet(frame, table_temp)
-            text = sidecar_text(run_sidecar(result, frame, columns, name=name))
-            sidecar_temp.write_text(text, encoding="utf-8", newline="\n")
+            write_table(result, frame, table_temp, sidecar_temp, name=name)
+
+
+def write_csv(frame: pd.DataFrame, path: Path) -> None:
+    """Write a frame as the CSV file ``export`` writes, through ``replacing``.
+
+    The file is UTF-8 with a byte-order mark and LF line ends; the index is not written.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        The table to write.
+    path : pathlib.Path
+        The file; an existing file is replaced, or left as it was if the write fails.
+
+    Raises
+    ------
+    OutputFileLockedError
+        If the file is read-only or open in another program; the message names it.
+    """
+    with replacing(path) as temp, temp.open("w", encoding="utf-8-sig", newline="") as out:
+        frame.to_csv(out, index=False, lineterminator="\n")
+
+
+def write_table(
+    result: Result, frame: pd.DataFrame, table: Path, sidecar: Path, *, name: str
+) -> RunSidecar:
+    """Write a result's table as parquet and its sidecar as JSON, as ``export`` writes them.
+
+    Parameters
+    ----------
+    result : Table, Coordinates or Survey
+        The result.
+    frame : pandas.DataFrame
+        Its table, ``result_frame(result)``.
+    table : pathlib.Path
+        The parquet file to write.
+    sidecar : pathlib.Path
+        The sidecar file to write, as UTF-8 with LF line ends.
+    name : str
+        The name the sidecar records.
+
+    Returns
+    -------
+    RunSidecar
+        The sidecar written.
+
+    Raises
+    ------
+    TypeError
+        If a column holds values no saved column kind describes (see ``write_parquet``), or
+        the provenance holds a value that is not JSON.
+    ValueError
+        If the provenance records no operation as text, or holds a non-finite float.
+    """
+    columns = write_parquet(frame, table)
+    record = run_sidecar(result, frame, columns, name=name)
+    sidecar.write_text(sidecar_text(record), encoding="utf-8", newline="\n")
+    return record
 
 
 def _refuse_existing(target: Path, sidecar: Path | None) -> None:

@@ -1,0 +1,350 @@
+"""Saved runs: ``save_run``, then ``read_run``, ``read_coordinates`` and ``export_run``."""
+
+from __future__ import annotations
+
+import dataclasses
+import errno
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+
+import numpy as np
+import openpyxl
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from soundscapy._frames import frame_hash
+from soundscapy._model import COL_ANGLE_SET, COL_FLAGS, COL_INCLUDED, COL_RESPONSE_ID
+from soundscapy.errors import (
+    DataIntegrityError,
+    DataReferenceError,
+    OutputFileExistsError,
+    OutputFileLockedError,
+    ProjectFormatError,
+    RunExistsError,
+)
+from soundscapy.projection.project import ProjectionSettings
+from soundscapy.survey.context import ContextJoinSettings, join_context
+from soundscapy.survey.read import ImportSettings
+from soundscapy.tables import Table
+from soundscapy.workspace import (
+    export,
+    export_run,
+    init_project,
+    read_coordinates,
+    read_run,
+    save_run,
+)
+from soundscapy.workspace._records import RunEntry, RunSidecar
+from soundscapy.workspace._store import read_project, write_manifest
+from tests._helpers import assert_coordinates_equal, assert_table_equal
+
+# A run saved by save_run under pandas 3.1 and pyarrow 26: the ISD rows 6, 109 and 1215
+# (one each from CamdenTown, EustonTap and CampoPrincipe) joined with a location table that
+# lacks EustonTap, so that row's city is null. Only the table and its sidecar are kept.
+RUN_FIXTURE = Path(__file__).parents[1] / "fixtures" / "runs" / "isd-location"
+
+
+@pytest.fixture
+def root(tmp_path) -> Path:
+    return init_project(tmp_path / "study")
+
+
+def _snapshot(root: Path) -> dict[str, bytes | None]:
+    """Every file's bytes, and every folder as ``None``, outside the staging folder."""
+    out: dict[str, bytes | None] = {}
+    for path in sorted(root.rglob("*")):
+        relpath = path.relative_to(root).as_posix()
+        if relpath.split("/")[0] != ".staging":
+            out[relpath] = path.read_bytes() if path.is_file() else None
+    return out
+
+
+def _status_frame(survey) -> pd.DataFrame:
+    """A survey's status as a saved run holds it, numpy booleans read back as nullable."""
+    frame = pd.DataFrame({COL_RESPONSE_ID: survey.response_id, **survey.status.label_arrays()})
+    return frame.astype({COL_INCLUDED: "boolean"})
+
+
+def _first(coords, n_rows: int):
+    return coords.select(np.arange(coords.n()) < n_rows)
+
+
+# --- Coordinates read back equal ----------------------------------------------------------------
+
+
+def test_saved_coordinates_read_back_equal(root, isd_coords, tmp_path):
+    save_run(root, "isd-project", isd_coords)
+    back = read_coordinates(root, "isd-project")
+    assert_coordinates_equal(back, isd_coords)
+    assert isinstance(back.settings, ProjectionSettings)
+    folder = root / "runs" / "isd-project"
+    names = sorted(path.name for path in folder.iterdir())
+    assert names == ["coordinates.csv", "coordinates.json", "coordinates.parquet"]
+    expected_hash = frame_hash(isd_coords.to_frame())
+    assert read_project(root)[1].runs == {"isd-project": RunEntry(frame_hash=expected_hash)}
+    # The run's CSV copy is what export writes for the same result.
+    export(isd_coords, tmp_path / "export.csv")
+    assert (folder / "coordinates.csv").read_bytes() == (tmp_path / "export.csv").read_bytes()
+
+
+def test_coordinates_of_excluded_rows_read_back_equal(root, isd_coords):
+    excluded = isd_coords.select(~isd_coords.labels[COL_INCLUDED])
+    # Every coordinate NaN and every angle set label empty: columns with no value to keep.
+    assert excluded.n() == 16
+    assert np.isnan(excluded.xy).all()
+    assert excluded.labels[COL_ANGLE_SET].tolist() == [""] * 16
+    save_run(root, "excluded", excluded)
+    assert_coordinates_equal(read_coordinates(root, "excluded"), excluded)
+
+
+def test_a_float_label_reads_back_with_its_nan(root, isd_coords):
+    share = np.linspace(0.0, 1.0, isd_coords.n())
+    share[3] = np.nan
+    with_share = dataclasses.replace(isd_coords, labels={**isd_coords.labels, "share": share})
+    save_run(root, "share", with_share)
+    back = read_coordinates(root, "share")
+    assert_coordinates_equal(back, with_share)
+    assert back.labels["share"].dtype == np.float64
+
+
+def test_a_label_no_coordinates_label_kind_describes_is_refused_on_reading(root, isd_coords):
+    visits = dataclasses.replace(
+        isd_coords, labels={**isd_coords.labels, "visits": np.arange(isd_coords.n())}
+    )
+    save_run(root, "visits", visits)
+    with pytest.raises(TypeError, match=re.escape("'visits'")):
+        read_coordinates(root, "visits")
+
+
+# --- read_run -----------------------------------------------------------------------------------
+
+
+def _with_fixture_run(tmp_path) -> tuple[Path, dict]:
+    """A new project whose manifest lists the committed run as ``isd-location``."""
+    root = init_project(tmp_path / "study")
+    shutil.copytree(RUN_FIXTURE, root / "runs" / "isd-location")
+    sidecar = json.loads((RUN_FIXTURE / "table.json").read_text(encoding="utf-8"))
+    entry = RunEntry(frame_hash=sidecar["frame_hash"])
+    write_manifest(root, read_project(root)[1].model_copy(update={"runs": {"isd-location": entry}}))
+    return root, sidecar
+
+
+def test_a_run_saved_under_pandas_3_reads_back_with_its_null(tmp_path):
+    root, sidecar = _with_fixture_run(tmp_path)
+    assert sidecar["provenance"]["libraries"]["pandas"].startswith("3.")
+    table = read_run(root, "isd-location")
+    expected = pd.DataFrame(
+        {
+            "response_id": [
+                "CamdenTown/CamdenTown1/CT101/525",
+                "EustonTap/EustonTap1/ET101/1284",
+                "CampoPrincipe/CampoPrincipe1/CP0/10102",
+            ],
+            "LocationID": ["CamdenTown", "EustonTap", "CampoPrincipe"],
+            "city": ["London", None, "Granada"],
+            "green_share": [0.1, np.nan, 0.35],
+            "benches": pd.array([4, pd.NA, 12], dtype="Int64"),
+        }
+    )
+    # In this pandas' own text dtype: object on 2.2, str on 3, a null kept as a null.
+    pd.testing.assert_frame_equal(table.frame, expected)
+    assert table.frame["city"].isna().tolist() == [False, True, False]
+    assert frame_hash(table.frame) == sidecar["frame_hash"]
+    assert table.name == "location"
+    assert type(table.settings) is ContextJoinSettings
+    assert table.settings == ContextJoinSettings(level="location")
+    note = "1 location key not in the table ('EustonTap'): 1 row hold nulls in its columns"
+    assert table.notes == (note,)
+
+
+def test_read_run_of_coordinates_gives_their_frame_with_its_dtypes(root, isd_coords):
+    save_run(root, "isd-project", isd_coords)
+    table = read_run(root, "isd-project")
+    # The saved table keeps every column's dtype but one: numpy booleans read back as
+    # pandas' nullable boolean.
+    expected = isd_coords.to_frame().astype({COL_INCLUDED: "boolean"})
+    pd.testing.assert_frame_equal(table.frame, expected)
+    assert table.name == "isd-project"
+    assert type(table.settings) is ProjectionSettings
+    assert table.settings == isd_coords.settings
+    assert table.provenance == isd_coords.provenance
+    assert table.notes == ()
+
+
+def test_read_run_of_a_survey_gives_its_status_with_import_settings(root, isd_survey):
+    save_run(root, "isd-status", isd_survey)
+    table = read_run(root, "isd-status")
+    pd.testing.assert_frame_equal(table.frame, _status_frame(isd_survey))
+    assert type(table.settings) is ImportSettings
+    assert table.settings == isd_survey.settings
+    assert table.provenance == isd_survey.provenance
+    assert sorted(path.name for path in (root / "runs" / "isd-status").iterdir()) == [
+        "status.csv",
+        "status.json",
+        "status.parquet",
+    ]
+
+
+def test_a_saved_table_reads_back_equal(root, isd_survey):
+    location = pd.DataFrame({"LocationID": ["CamdenTown", "SanMarco"], "city": ["London", None]})
+    joined = join_context(isd_survey, location, "location")
+    save_run(root, "joined", joined)
+    assert_table_equal(read_run(root, "joined"), joined)
+
+
+# --- Existing runs ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["isd", "ISD"])
+def test_a_second_save_of_a_run_name_is_refused(root, isd_survey, isd_coords, name):
+    save_run(root, "isd", isd_survey)
+    before = _snapshot(root)
+    with pytest.raises(RunExistsError, match=re.escape("'isd'")) as err:
+        save_run(root, name, isd_coords)
+    assert "overwrite=True" in err.value.hint
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("name", ["isd", "ISD"])
+def test_overwrite_replaces_the_whole_run(root, isd_survey, isd_coords, name):
+    save_run(root, "isd", isd_survey)
+    save_run(root, name, isd_coords, overwrite=True)
+    # The run keeps the name it was first saved under; no file of the old run is left.
+    folder = root / "runs" / "isd"
+    names = sorted(path.name for path in folder.iterdir())
+    assert names == ["coordinates.csv", "coordinates.json", "coordinates.parquet"]
+    assert [path.name for path in (root / "runs").iterdir()] == ["isd"]
+    expected_hash = frame_hash(isd_coords.to_frame())
+    assert read_project(root)[1].runs == {"isd": RunEntry(frame_hash=expected_hash)}
+    assert_coordinates_equal(read_coordinates(root, name), isd_coords)
+
+
+def test_an_overwrite_whose_old_files_are_locked_keeps_the_old_run(
+    root, isd_survey, isd_coords, monkeypatch
+):
+    save_run(root, "isd", isd_survey)
+    before = _snapshot(root)
+    folder = root / "runs" / "isd"
+    replace = os.replace
+
+    def locked(source, destination):
+        # Moving the old run aside is the move a file open in Excel refuses on Windows.
+        if os.fspath(source) == os.fspath(folder):
+            raise PermissionError(errno.EACCES, "Permission denied", os.fspath(source))
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", locked)
+    with pytest.raises(OutputFileLockedError, match=re.escape(repr(str(folder)))):
+        save_run(root, "isd", isd_coords, overwrite=True)
+    assert _snapshot(root) == before
+
+
+# --- What reading checks ------------------------------------------------------------------------
+
+
+def test_an_edited_table_is_refused_naming_both_hashes(root, isd_survey):
+    save_run(root, "isd-status", isd_survey)
+    path = root / "runs" / "isd-status" / "status.parquet"
+    edited = pq.read_table(path).to_pandas()
+    edited.loc[0, COL_FLAGS] = "edited"
+    pq.write_table(pa.Table.from_pandas(edited, preserve_index=False), path)
+    recorded = read_project(root)[1].runs["isd-status"].frame_hash
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(path)))) as err:
+        read_run(root, "isd-status")
+    assert recorded in str(err.value)
+    assert frame_hash(edited) in str(err.value)
+
+
+def test_a_run_whose_files_are_another_runs_is_refused(root, isd_survey):
+    save_run(root, "all", isd_survey)
+    save_run(root, "first", isd_survey.select(np.arange(isd_survey.n()) < 10))
+    for name in ("status.parquet", "status.json"):
+        shutil.copyfile(root / "runs" / "first" / name, root / "runs" / "all" / name)
+    manifest = read_project(root)[1]
+    with pytest.raises(DataIntegrityError, match=re.escape(manifest.runs["all"].frame_hash)) as err:
+        read_run(root, "all")
+    assert manifest.runs["first"].frame_hash in str(err.value)
+
+
+def test_read_coordinates_of_a_status_run_names_its_kind(root, isd_survey):
+    save_run(root, "isd-status", isd_survey)
+    with pytest.raises(ProjectFormatError, match=re.escape("'status'")):
+        read_coordinates(root, "isd-status")
+
+
+def test_an_unknown_run_is_refused_listing_the_runs(root, isd_survey):
+    save_run(root, "isd-status", isd_survey)
+    save_run(root, "first", isd_survey.select(np.arange(isd_survey.n()) < 10))
+    for read in (read_run, read_coordinates):
+        with pytest.raises(DataReferenceError, match=re.escape("['first', 'isd-status']")):
+            read(root, "isd-project")
+
+
+def test_a_run_folder_the_manifest_does_not_list_is_not_read(root, isd_survey):
+    save_run(root, "isd-status", isd_survey)
+    shutil.copytree(root / "runs" / "isd-status", root / "runs" / "unlisted")
+    with pytest.raises(DataReferenceError, match=re.escape("'unlisted'")):
+        read_run(root, "unlisted")
+
+
+def test_a_run_without_its_sidecar_is_refused(root, isd_survey):
+    save_run(root, "isd-status", isd_survey)
+    folder = root / "runs" / "isd-status"
+    (folder / "status.json").unlink()
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(folder)))):
+        read_run(root, "isd-status")
+
+
+def test_a_result_whose_operation_has_no_settings_model_is_not_saved(root):
+    counts = Table(
+        frame=pd.DataFrame({"n": [3]}),
+        name="counts",
+        settings=ContextJoinSettings(level="location"),
+        provenance={"operation": "describe"},
+    )
+    before = _snapshot(root)
+    with pytest.raises(DataReferenceError, match=re.escape("'describe'")) as err:
+        save_run(root, "counts", counts)
+    assert "'join_context', 'project', 'read_survey'" in str(err.value)
+    assert _snapshot(root) == before
+
+
+# --- export_run ---------------------------------------------------------------------------------
+
+
+def test_export_run_to_xlsx_writes_the_data_sheet_of_the_read_run(root, isd_coords, tmp_path):
+    save_run(root, "isd-project", _first(isd_coords, 20))
+    export_run(root, "isd-project", tmp_path / "run.xlsx")
+    export(read_run(root, "isd-project"), tmp_path / "read.xlsx")
+    sheets = [openpyxl.load_workbook(tmp_path / name)["data"] for name in ("run.xlsx", "read.xlsx")]
+    run_rows, read_rows = (list(sheet.iter_rows(values_only=True)) for sheet in sheets)
+    assert len(run_rows) == 21
+    assert run_rows == read_rows
+
+
+def test_export_run_to_parquet_keeps_what_rebuilds_the_coordinates(root, isd_coords, tmp_path):
+    coords = _first(isd_coords, 20)
+    save_run(root, "isd-project", coords)
+    export_run(root, "isd-project", tmp_path / "x.parquet")
+    sidecar = RunSidecar.model_validate_json((tmp_path / "x.json").read_text(encoding="utf-8"))
+    assert sidecar.kind == "coordinates"
+    assert sidecar.coordinates is not None
+    assert sidecar.coordinates.circumplex == coords.circumplex
+    assert sidecar.coordinates.origin == coords.origin
+
+
+def test_export_run_replaces_an_existing_file_only_with_overwrite(root, isd_survey, tmp_path):
+    save_run(root, "isd-status", isd_survey)
+    target = tmp_path / "status.csv"
+    target.write_bytes(b"old")
+    with pytest.raises(OutputFileExistsError, match=re.escape(repr(str(target)))):
+        export_run(root, "isd-status", target)
+    assert target.read_bytes() == b"old"
+    export_run(root, "isd-status", target, overwrite=True)
+    export(read_run(root, "isd-status"), tmp_path / "read.csv")
+    assert target.read_bytes() == (tmp_path / "read.csv").read_bytes()

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from soundscapy.distribution.coordinates import Coordinates
     from soundscapy.survey.read import Survey
+    from soundscapy.tables import Table
 
 # The synthetic indoor circumplex (PRD FR-2.0) and the survey and mapping that use it.
 INDOOR = Path(__file__).parent / "fixtures" / "indoor"
@@ -135,3 +136,52 @@ def read_indoor(instruments: Instruments) -> Survey:
         resolution=resolve_import_settings(),
         instruments=instruments,
     )
+
+
+def assert_coordinates_equal(actual: Coordinates, expected: Coordinates) -> None:
+    """Assert two ``Coordinates`` are equal value for value, dtype for dtype.
+
+    ``xy`` must match exactly, NaN where ``expected`` has NaN; the labels must have the
+    same names in the same order, each with the same dtype and values, and an object label
+    the same Python type in every cell, so text read back as numpy ``str_`` or a pandas
+    string fails; the circumplex, origin, settings (of the same model) and provenance
+    must be equal.
+    """
+    assert actual.xy.dtype == expected.xy.dtype
+    np.testing.assert_array_equal(actual.xy, expected.xy)
+    assert list(actual.labels) == list(expected.labels)
+    for name, values in expected.labels.items():
+        got = actual.labels[name]
+        assert got.dtype == values.dtype, name
+        np.testing.assert_array_equal(got, values, err_msg=name)
+        if values.dtype == object:
+            assert [type(cell) for cell in got.tolist()] == [type(cell) for cell in values], name
+    assert actual.circumplex == expected.circumplex
+    assert actual.origin == expected.origin
+    assert type(actual.settings) is type(expected.settings)
+    assert actual.settings == expected.settings
+    assert actual.provenance == expected.provenance
+
+
+def assert_table_equal(actual: Table, expected: Table) -> None:
+    """Assert two ``Table`` objects hold the same frame, dtypes included, and records.
+
+    The frames must have the same columns in order, each of the same dtype, the same
+    index, and equal values with a null wherever ``expected`` has one; the names, the
+    settings (of the same model), the provenance and the notes must be equal.
+
+    Nulls compare as nulls whichever object stands for them. On pandas 2.2 an object text
+    column can hold both ``None`` and NaN (``join_context`` gives an unmatched row NaN
+    beside a user's ``None``), and parquet stores one null, read back as ``None``:
+    ``DataFrame.equals`` counts both as the null they are, where ``assert_frame_equal``
+    warns that a later pandas will not. Text restores as pandas 3's ``str`` dtype, whose
+    one null is NaN, so that later pandas never meets the mix.
+    """
+    assert list(actual.frame.columns) == list(expected.frame.columns)
+    assert actual.frame.dtypes.to_dict() == expected.frame.dtypes.to_dict()
+    assert actual.frame.equals(expected.frame)
+    assert actual.name == expected.name
+    assert type(actual.settings) is type(expected.settings)
+    assert actual.settings == expected.settings
+    assert actual.provenance == expected.provenance
+    assert actual.notes == expected.notes
