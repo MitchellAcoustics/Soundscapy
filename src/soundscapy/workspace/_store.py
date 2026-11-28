@@ -220,7 +220,13 @@ class Transaction:
         -------
         pathlib.Path
             A path in the staging folder, whose folder exists, for the caller to write.
+
+        Raises
+        ------
+        ValueError
+            If ``relpath`` is, is inside, or holds a path already staged or removed.
         """
+        self._claim(relpath)
         staged = self._new / relpath
         staged.parent.mkdir(parents=True, exist_ok=True)
         self._staged[relpath] = None
@@ -239,7 +245,13 @@ class Transaction:
         -------
         pathlib.Path
             The new, empty folder in the staging folder, for the caller to fill.
+
+        Raises
+        ------
+        ValueError
+            If ``relpath`` is, is inside, or holds a path already staged or removed.
         """
+        self._claim(relpath)
         staged = self._new / relpath
         staged.mkdir(parents=True)
         self._staged[relpath] = None
@@ -252,8 +264,28 @@ class Transaction:
         ----------
         relpath : pathlib.PurePosixPath
             Its place in the project.
+
+        Raises
+        ------
+        ValueError
+            If ``relpath`` is, is inside, or holds a path already staged or removed.
         """
+        self._claim(relpath)
         self._removed[relpath] = None
+
+    def _claim(self, relpath: PurePosixPath) -> None:
+        """Raise ``ValueError`` if ``relpath`` is, is inside, or holds a path already in.
+
+        ``commit`` moves each path aside and back on its own, so two that overlap would
+        move one inside the other twice; a change names each place in the project once.
+        """
+        for taken in (*self._staged, *self._removed):
+            if relpath == taken or taken in relpath.parents or relpath in taken.parents:
+                msg = (
+                    f"{str(relpath)!r} overlaps {str(taken)!r}, already in this change; "
+                    "a change names each file or folder once, and nothing inside another"
+                )
+                raise ValueError(msg)
 
     def commit(self, manifest: Manifest) -> None:
         """Move the staged changes into place, then replace the manifest: the commit.

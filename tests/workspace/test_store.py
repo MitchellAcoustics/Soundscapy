@@ -263,6 +263,36 @@ def test_an_undo_step_that_fails_keeps_the_old_copy_for_the_next_change(project,
     _assert_changes_committed(project, manifest)
 
 
+_ISD = PurePosixPath("datasets/isd")
+_LOCATION = PurePosixPath("datasets/isd/context/location.csv")
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (("stage_folder", _ISD), ("remove", _LOCATION)),
+        (("remove", _ISD), ("remove", _LOCATION)),
+        (("remove", _ISD), ("stage_file", _LOCATION)),
+        (("stage_file", _LOCATION), ("stage_folder", _ISD)),
+        (("stage_file", _LOCATION), ("remove", _LOCATION)),
+    ],
+    ids=[
+        "folder-then-file-in-it",
+        "removals",
+        "removal-then-file-in-it",
+        "file-then-its-folder",
+        "same-path",
+    ],
+)
+def test_a_path_inside_or_around_one_already_in_the_change_is_refused(project, first, second):
+    before = _snapshot(project)
+    with transaction(project) as txn:
+        getattr(txn, first[0])(first[1])
+        with pytest.raises(ValueError, match=re.escape(f"{str(first[1])!r}")):
+            getattr(txn, second[0])(second[1])
+    assert _snapshot(project) == before
+
+
 def test_a_staging_folder_left_by_an_interrupted_run_is_ignored_then_cleaned(project):
     manifest = _manifest(project)
     # What a process killed before its commit started can leave: its staging folder, with
