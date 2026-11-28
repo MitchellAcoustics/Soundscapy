@@ -328,6 +328,99 @@ def test_settings_file_bad_value_fails_validation_with_the_path(tmp_path):
         _projection(settings=path)
 
 
+# --- The project's settings.toml (rank 3) ---------------------------------------------------------
+
+
+def _ref(label):
+    return _projection(profile=label).profile
+
+
+def test_project_section_ranks_below_the_settings_file_mapping_and_keyword(tmp_path):
+    project = ("sal-2026@1", {"describe": {"a": 4, "b": "project"}})
+    assert _toy(project=project).settings == _Toy(a=4, b="project")
+    path = write_text(tmp_path, 'extends = "sal-2026"\n[describe]\na = 1\n')
+    assert _toy(project=project, settings=path).settings == _Toy(a=1, b="project")
+    assert _toy(project=project, settings={"a": 2}).settings == _Toy(a=2, b="project")
+    assert _toy(project=project, keywords={"a": 3}).settings == _Toy(a=3, b="project")
+
+
+def test_project_section_beats_the_profile_section():
+    project = ("sal-2026@1", {"projection": {"angles": {"default": "equal"}}})
+    assert _projection().settings.angles.default == _SATP
+    assert _projection(project=project).settings.angles.default == "equal"
+
+
+def test_project_extends_is_the_base_when_nothing_else_names_one():
+    resolved = _projection(project=("iso-12913-3-2024@1", {}))
+    assert resolved.profile == _ref("iso-12913-3-2024")
+    assert resolved.profile_inherited is None
+    assert resolved.settings.formulation == "canonical"
+    assert resolved.settings.angles.default == "equal"
+
+
+def test_inherited_profile_beats_the_project_extends():
+    inherited = _ref("iso-12913-3-2019")
+    resolved = _projection(project=("iso-12913-3-2024@1", {}), inherited=inherited)
+    assert resolved.profile == inherited
+    assert resolved.profile_inherited is None
+
+
+def test_settings_file_extends_beats_the_inherited_profile_and_the_project_extends(tmp_path):
+    inherited = _ref("iso-12913-3-2019")
+    path = write_text(tmp_path, 'extends = "sal-2026"\n')
+    resolved = _projection(project=("iso-12913-3-2024@1", {}), inherited=inherited, settings=path)
+    assert resolved.profile.label == "sal-2026@1"
+    assert resolved.profile_inherited == inherited
+
+
+def test_explicit_profile_beats_every_other_base(tmp_path):
+    inherited = _ref("iso-12913-3-2024")
+    path = write_text(tmp_path, 'extends = "sal-2026"\n')
+    resolved = _projection(
+        profile="iso-12913-3-2019",
+        project=("sal-2026@1", {}),
+        inherited=inherited,
+        settings=path,
+    )
+    assert resolved.profile.label == "iso-12913-3-2019@1"
+    assert resolved.profile_inherited == inherited
+
+
+def test_project_extends_never_becomes_the_inherited_profile(tmp_path):
+    # The project's extends is a base step, not the input's recorded profile, so replacing
+    # it records nothing.
+    project = ("iso-12913-3-2019@1", {})
+    under_keyword = _projection(project=project, profile="sal-2026")
+    assert under_keyword.profile.label == "sal-2026@1"
+    assert under_keyword.profile_inherited is None
+    path = write_text(tmp_path, 'extends = "sal-2026"\n')
+    under_file = _projection(project=project, settings=path)
+    assert under_file.profile.label == "sal-2026@1"
+    assert under_file.profile_inherited is None
+
+
+def test_project_section_still_applies_when_another_profile_is_the_base():
+    project = ("iso-12913-3-2019@1", {"projection": {"angles": {"on_uncovered": "exclude"}}})
+    resolved = _projection(project=project, profile="sal-2026")
+    assert resolved.settings.formulation == "canonical"
+    assert resolved.settings.angles == AngleSelection(default=_SATP, on_uncovered="exclude")
+
+
+def test_project_section_cannot_change_a_field_the_iso_base_locks():
+    project = ("iso-12913-3-2019@1", {"projection": {"formulation": "canonical"}})
+    with pytest.raises(ProfileConstraintError, match=re.escape("projection.formulation")):
+        _projection(project=project)
+    # The lock is the base's, whichever step chose it: here the input's recorded profile.
+    unlocked = ("sal-2026@1", {"projection": {"formulation": "aletta2024"}})
+    with pytest.raises(ProfileConstraintError, match=re.escape("projection.formulation")):
+        _projection(project=unlocked, inherited=_ref("iso-12913-3-2019"))
+
+
+def test_project_section_values_are_recorded_as_overrides():
+    project = ("sal-2026@1", {"projection": {"angles": {"on_uncovered": "exclude"}}})
+    assert _projection(project=project).overrides == {"projection.angles.on_uncovered": "exclude"}
+
+
 # --- Models ---------------------------------------------------------------------------------------
 
 
