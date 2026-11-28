@@ -24,6 +24,7 @@ from soundscapy.provenance import hash_file
 from soundscapy.workspace import (
     _project,
     add_dataset,
+    add_table,
     init_project,
     open_dataset,
     register_angle_set,
@@ -31,7 +32,7 @@ from soundscapy.workspace import (
 )
 from soundscapy.workspace._records import RegisteredFile
 from soundscapy.workspace._store import read_project
-from tests._helpers import INDOOR, SYNTHETIC_TIERS, medium_warning, project_files
+from tests._helpers import INDOOR, SYNTHETIC_TIERS, medium_warning, project_files, write_csv
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -153,6 +154,21 @@ def test_a_registered_angle_set_projects_and_is_recorded_by_its_file_hash(root, 
     ]
 
 
+def test_a_survey_opened_through_a_relative_path_finds_its_set_from_another_folder(
+    root, tmp_path, monkeypatch
+):
+    register_angle_set(root, SYNTHETIC_FILE)
+    _add_tiers(root)
+    monkeypatch.chdir(root.parent)
+    survey = open_dataset(root.name, "tiers")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    with medium_warning():
+        coords = _project_tiers(survey)
+    assert [ref["hash"] for ref in _angle_set_refs(coords)] == [hash_file(SYNTHETIC_FILE)]
+
+
 def test_a_set_the_project_does_not_register_is_looked_up_among_the_shipped(root):
     register_angle_set(root, SYNTHETIC_FILE)
     add_dataset(root, "hand", HAND_VALUES / "hand_values.csv", HAND_VALUES / "mapping.toml")
@@ -220,6 +236,29 @@ def test_a_label_equal_to_a_registered_one_after_case_folding_is_refused(root, t
     with pytest.raises(ProjectEntryExistsError, match=re.escape(f"'{SYNTHETIC_LABEL}'")):
         register_angle_set(root, path)
     assert project_files(root) == before
+
+
+def test_a_name_registered_in_another_spelling_is_refused_in_a_new_version(root, tmp_path):
+    # Both versions would share the folder angle_sets/synthetic-tiers on macOS and Windows.
+    register_angle_set(root, SYNTHETIC_FILE)
+    path = _relabelled(SYNTHETIC_FILE, tmp_path, "Synthetic-Tiers", "2")
+    before = project_files(root)
+    with pytest.raises(ProjectEntryExistsError, match=re.escape("'Synthetic-Tiers'")) as err:
+        register_angle_set(root, path)
+    assert "'synthetic-tiers'" in str(err.value)
+    assert "'synthetic-tiers'" in err.value.hint
+    assert project_files(root) == before
+
+
+def test_a_registered_name_in_its_registered_spelling_takes_a_new_version(root, tmp_path):
+    register_angle_set(root, SYNTHETIC_FILE)
+    path = _relabelled(SYNTHETIC_FILE, tmp_path, "synthetic-tiers", "2")
+    register_angle_set(root, path)
+    assert (root / "angle_sets" / "synthetic-tiers" / "2.toml").read_bytes() == path.read_bytes()
+    assert read_project(root)[1].angle_sets == (
+        RegisteredFile(name="synthetic-tiers", version="1", hash=hash_file(SYNTHETIC_FILE)),
+        RegisteredFile(name="synthetic-tiers", version="2", hash=hash_file(path)),
+    )
 
 
 @pytest.mark.parametrize(
@@ -291,7 +330,7 @@ def test_a_file_that_fails_validation_is_refused(root, tmp_path, register, sourc
     assert data.count(valid) == 1
     path.write_bytes(data.replace(valid, invalid))
     before = project_files(root)
-    with pytest.raises(SettingsError, match=re.escape(str(path))):
+    with pytest.raises(SettingsError, match=re.escape(repr(str(path)))):
         register(root, path)
     assert project_files(root) == before
 
@@ -324,6 +363,24 @@ def test_a_file_changed_while_being_registered_is_refused(
     assert checked in str(err.value)
     assert hash_file(path) in str(err.value)
     assert project_files(root) == before
+
+
+def test_add_table_reads_the_mapping_with_the_registered_circumplex(root, tmp_path):
+    register_circumplex(root, INDOOR_FILE)
+    # The indoor survey and mapping, with a location column added: every response is at A.
+    header, *rows = (INDOOR / "survey.csv").read_text("utf-8").splitlines()
+    survey = write_csv(tmp_path, f"site,{header}", *(f"A,{row}" for row in rows), name="sited.csv")
+    text = (INDOOR / "mapping.toml").read_text("utf-8")
+    assert text.count('response = "ID"\n') == 1
+    mapping = tmp_path / "sited-mapping.toml"
+    mapping.write_bytes(
+        text.replace('response = "ID"\n', 'response = "ID"\nlocation = "site"\n').encode("utf-8")
+    )
+    add_dataset(root, "indoor", survey, mapping)
+    table = tmp_path / "sites.csv"
+    table.write_bytes(b"site,room\nA,library\n")
+    add_table(root, "indoor", "location", table)
+    assert read_project(root)[1].datasets["indoor"].context == {"location": hash_file(table)}
 
 
 def test_registering_never_changes_what_the_shipped_loaders_return(root):

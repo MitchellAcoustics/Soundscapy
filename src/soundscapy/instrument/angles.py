@@ -303,7 +303,7 @@ def read_angle_set(path: str | os.PathLike[str]) -> AngleSet:
         keeps pydantic's field paths.
     """
     text = read_user_file(path, what="angle set file", error=DataReferenceError)
-    return from_toml(AngleSet, text, context=f"angle set {os.fspath(path)}")
+    return from_toml(AngleSet, text, context=f"angle set {os.fspath(path)!r}")
 
 
 def _parse_ref(value: object, *, allow_equal: bool) -> object:

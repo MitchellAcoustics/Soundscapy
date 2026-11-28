@@ -617,9 +617,11 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
         If the file is not valid TOML or fails validation; the message names the file.
     ProjectEntryExistsError
         If soundscapy ships an angle set or a circumplex of the set's name, in any version
-        (the message names the shipped label); or if the project registers the same label,
-        the same after case-folding, from a file with other bytes (the message names both
-        hashes). Registering the same bytes again changes nothing.
+        (the message names the shipped label); if the project registers an angle set of
+        the same name after case-folding in another spelling (the message names both
+        spellings); or if the project registers the same label, the same after
+        case-folding, from a file with other bytes (the message names both hashes).
+        Registering the same bytes again changes nothing.
     DataIntegrityError
         If the file changed between being read and being copied; the message names it and
         both hashes.
@@ -670,9 +672,11 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
         If the file is not valid TOML or fails validation; the message names the file.
     ProjectEntryExistsError
         If soundscapy ships a circumplex or an angle set of the circumplex's name, in any
-        version (the message names the shipped label); or if the project registers the
-        same label, the same after case-folding, from a file with other bytes (the message
-        names both hashes). Registering the same bytes again changes nothing.
+        version (the message names the shipped label); if the project registers a
+        circumplex of the same name after case-folding in another spelling (the message
+        names both spellings); or if the project registers the same label, the same after
+        case-folding, from a file with other bytes (the message names both hashes).
+        Registering the same bytes again changes nothing.
     DataIntegrityError
         If the file changed between being read and being copied; the message names it and
         both hashes.
@@ -719,9 +723,19 @@ def _register(
         raise ProjectEntryExistsError(
             msg, hint="change the name the file declares to one soundscapy does not ship"
         )
+    registered: tuple[RegisteredFile, ...] = getattr(manifest, kind.field)
+    # Names equal after case-folding are one name, kept in one folder, so it has one spelling.
+    same_name = [entry for entry in registered if entry.name.casefold() == found.name.casefold()]
+    if same_name and same_name[0].name != found.name:
+        spelled = same_name[0].name
+        msg = f"the {kind.what} {label!r} cannot be registered: the project registers the "
+        msg += f"{kind.what} {versioned_label(spelled, same_name[0].version)!r}, and "
+        msg += f"{found.name!r} is the name {spelled!r} spelled otherwise; names equal after "
+        msg += "case-folding are the same name"
+        hint = f"declare the name as {spelled!r}, the registered spelling, in the file"
+        raise ProjectEntryExistsError(msg, hint=hint)
     data = source.read_bytes()
     digest = _unchanged(source, data, checked, what=f"{kind.what} file")
-    registered: tuple[RegisteredFile, ...] = getattr(manifest, kind.field)
     entries = {versioned_label(entry.name, entry.version): entry for entry in registered}
     existing = existing_name(label, entries)
     if existing is not None:
@@ -792,7 +806,9 @@ class _RegisteredInstruments(Instruments):
 
     def __init__(self, root: Path, manifest: Manifest) -> None:
         super().__init__()
-        self._root = root
+        # Absolute, so a lookup still finds the files after the working folder changes, or
+        # in a worker process started in another one.
+        self._root = root.absolute()
         self._angle_set_hashes = {(f.name, f.version): f.hash for f in manifest.angle_sets}
         self._circumplex_hashes = {(f.name, f.version): f.hash for f in manifest.circumplexes}
 
