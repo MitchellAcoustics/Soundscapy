@@ -22,6 +22,7 @@ from soundscapy.instrument.circumplex import Attribute, Axis, Circumplex, Transl
 from soundscapy.profiles import ProfileHeader, ProfileRef
 from soundscapy.projection.project import ProjectionSettings
 from soundscapy.provenance import hash_file, hash_json
+from soundscapy.survey.context import ContextJoinSettings
 from soundscapy.survey.mapping import (
     Coding,
     FlagSpec,
@@ -201,6 +202,7 @@ MODELS: list[FrozenModel] = [
     CategoryColumn(name="level", kind="category", categories=("low", "mid", "high"), ordered=True),
     DatetimeColumn(name="start", kind="datetime64", unit="ms", zone="Europe/London"),
     _COORDINATES_RECORD,
+    ContextJoinSettings(level="session"),
     RunSidecar(
         format=1,
         kind="coordinates",

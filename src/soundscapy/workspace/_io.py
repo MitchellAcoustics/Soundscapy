@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 
-from soundscapy._frames import require_frame, with_columns, write_parquet
+from soundscapy._frames import column_text, require_frame, with_columns, write_parquet
 from soundscapy._log import logger
 from soundscapy._model import (
     COL_ANGLE_SET,
@@ -28,12 +28,13 @@ from soundscapy._model import (
     COL_LANGUAGE,
     COL_REASONS,
     COL_RESPONSE_ID,
+    SSP_PREFIX,
     axis_column,
     dump_json,
 )
-from soundscapy.distribution.coordinates import Coordinates, n
 from soundscapy.errors import (
     AlignmentError,
+    ColumnCollisionError,
     FileFormatError,
     OutputFileExistsError,
     OutputFileLockedError,
@@ -42,6 +43,7 @@ from soundscapy.errors import (
 )
 from soundscapy.provenance import canonical_json
 from soundscapy.survey._ids import _id_text, check_unique, join_id_parts
+from soundscapy.survey.context import RESPONSE_ID
 from soundscapy.tables import Table
 from soundscapy.workspace._records import plain_json, result_frame, run_sidecar, sidecar_text
 
@@ -52,12 +54,16 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
     from openpyxl import Workbook
 
+    from soundscapy.distribution.coordinates import Coordinates
     from soundscapy.survey.read import Survey
     from soundscapy.workspace._records import Result
 
 __all__ = ["attach", "export"]
 
 _LABELS: Final = (COL_INCLUDED, COL_REASONS, COL_FLAGS, COL_LANGUAGE, COL_ANGLE_SET)
+# The columns of a per-response table that attach leaves out: the response id it aligns by,
+# and the status columns, which attaching the coordinates adds.
+_NOT_ATTACHED: Final = frozenset({RESPONSE_ID, COL_INCLUDED, COL_REASONS, COL_FLAGS})
 _REREAD_REMEDY: Final = (
     "if the frame was re-read from the survey file, its ids may have lost their text "
     '(leading zeros, as when "007" reads as 7): re-read the file with every column as '
@@ -65,13 +71,18 @@ _REREAD_REMEDY: Final = (
 )
 
 
-def attach(frame: pd.DataFrame, result: Coordinates) -> pd.DataFrame:
+def attach(frame: pd.DataFrame, result: Coordinates | Table) -> pd.DataFrame:
     """Append a result's ``ssp_`` columns to the user's own frame.
 
-    Appends ``ssp_<axis id>`` for the x and the y axis (for example ``ssp_ISOPleasant``
-    and ``ssp_ISOEventful``, dimensionless), then ``ssp_included``, ``ssp_reasons``,
-    ``ssp_flags``, ``ssp_language`` and ``ssp_angle_set``. Rows are aligned by the rule
-    that built the result's response ids, ``provenance["response_id_source"]``:
+    For a ``Coordinates``, appends ``ssp_<axis id>`` for the x and the y axis (for example
+    ``ssp_ISOPleasant`` and ``ssp_ISOEventful``, dimensionless), then ``ssp_included``,
+    ``ssp_reasons``, ``ssp_flags``, ``ssp_language`` and ``ssp_angle_set``. For a
+    per-response ``Table``, one that holds each row's response id in a ``response_id``
+    column, such as ``join_context()`` returns, appends each of its columns other than
+    ``response_id`` and the status columns (``ssp_included``, ``ssp_reasons`` and
+    ``ssp_flags``), in its order, named with the ``ssp_`` prefix: a joined location
+    table's ``city`` becomes ``ssp_city``. Rows are aligned by the rule that built the
+    result's response ids, ``provenance["response_id_source"]``:
 
     - ``"column"`` or ``"key"``: each frame row's id is rebuilt from the columns in
       ``provenance["response_id_columns"]``, in that order, as the survey was read: each
@@ -96,16 +107,20 @@ def attach(frame: pd.DataFrame, result: Coordinates) -> pd.DataFrame:
     frame : pandas.DataFrame
         The user's frame; it is not changed. Convert a polars or Arrow frame with
         ``.to_pandas()`` first.
-    result : Coordinates
-        Projected responses from a survey.
+    result : Coordinates or Table
+        Projected responses from a survey, or a per-response table derived from one.
 
     Returns
     -------
     pandas.DataFrame
         A new frame, with the added columns last and ``frame``'s index. Rows that match no
-        response are null in every added column: NaN in the coordinate and text columns,
-        and ``pd.NA`` in ``ssp_included``, a nullable ``"boolean"`` column, so
-        ``frame[frame["ssp_included"]]`` still selects the included responses.
+        response are null in every added column. From a ``Coordinates``: NaN in the
+        coordinate and text columns, and ``pd.NA`` in ``ssp_included``, a nullable
+        ``"boolean"`` column, so ``frame[frame["ssp_included"]]`` still selects the
+        included responses. From a ``Table``, a column keeps its dtype when every frame row
+        matches; otherwise its nulls are as a pandas left merge gives them: ``pd.NA`` in a
+        nullable column, while an integer column becomes float64 with NaN and a boolean
+        column object with NaN.
 
     Raises
     ------
@@ -118,34 +133,42 @@ def attach(frame: pd.DataFrame, result: Coordinates) -> pd.DataFrame:
         no known id source.
     ColumnCollisionError
         If an added column's name is already in the frame; ``attach`` never overwrites.
+
+    References
+    ----------
+    Spec 6.16: ``attach`` appends ``ssp_`` columns for a ``Coordinates`` or a per-response
+    ``Table``, aligned on the response id by the rule the result's provenance records.
     """
     frame = require_frame(frame)
     n_rows = len(frame)
-    x_axis, y_axis = result.circumplex.axes
-    columns: dict[str, NDArray[Any]] = {
-        axis_column(x_axis.id): result.xy[:, 0],
-        axis_column(y_axis.id): result.xy[:, 1],
-        **{name: result.labels[name] for name in _LABELS},
-    }
+    if isinstance(result, Table):
+        response_ids = column_text(result.frame, RESPONSE_ID)
+    else:
+        response_ids = result.labels[COL_RESPONSE_ID]
+    n_result = len(response_ids)
     source = result.provenance.get("response_id_source")
     if source == "row":
-        if n_rows != n(result):
+        if n_rows != n_result:
             msg = "aligning by position needs the survey's row count: the frame has "
-            msg += f"{n_rows} {_plural(n_rows, 'row')}; the survey has {n(result)}"
+            msg += f"{n_rows} {_plural(n_rows, 'row')}; the survey has {n_result}"
             raise AlignmentError(msg, hint="attach to survey.data, which always aligns")
         alignment, index, matched = "position", np.arange(n_rows), np.ones(n_rows, dtype=bool)
     elif source in ("column", "key"):
         alignment = "id"
-        index, matched = _match_ids(frame, result)
+        index, matched = _match_ids(frame, result.provenance, response_ids)
     else:
         msg = f"the result records no known response id source: {source!r}"
         raise AlignmentError(msg)
-    gathered = {name: values[index] for name, values in columns.items()}
-    out = with_columns(frame, gathered, valid=matched)
+    if isinstance(result, Table):
+        out = _with_table_columns(frame, result.frame, np.where(matched, index, -1))
+    else:
+        columns = _coordinate_columns(result)
+        gathered = {name: values[index] for name, values in columns.items()}
+        out = with_columns(frame, gathered, valid=matched)
     n_matched = int(matched.sum())
     message = f"attach: aligned by {alignment}; {n_matched} of {n_rows} frame rows matched"
     # Frame ids are unique, so each matched frame row is a distinct survey response.
-    left_out = n(result) - n_matched
+    left_out = n_result - n_matched
     if left_out:
         message += f"; {left_out} survey {_plural(left_out, 'response')} matched no frame row"
         logger.warning("%s; %s", message, _REREAD_REMEDY)
@@ -154,9 +177,34 @@ def attach(frame: pd.DataFrame, result: Coordinates) -> pd.DataFrame:
     return out
 
 
-def _str_list(result: Coordinates, key: str) -> list[str]:
+def _coordinate_columns(result: Coordinates) -> dict[str, NDArray[Any]]:
+    """Return the columns ``attach`` adds for a ``Coordinates``, by added name."""
+    x_axis, y_axis = result.circumplex.axes
+    return {
+        axis_column(x_axis.id): result.xy[:, 0],
+        axis_column(y_axis.id): result.xy[:, 1],
+        **{name: result.labels[name] for name in _LABELS},
+    }
+
+
+def _with_table_columns(
+    frame: pd.DataFrame, table: pd.DataFrame, rows: NDArray[np.intp]
+) -> pd.DataFrame:
+    """Return ``frame`` with a table's columns added, prefixed; row ``-1`` gives nulls."""
+    names = {f"{SSP_PREFIX}{name}": name for name in table.columns if name not in _NOT_ATTACHED}
+    clashes = [name for name in names if name in frame.columns]
+    if clashes:
+        msg = f"columns {clashes} are already in the frame; rename or drop them first"
+        raise ColumnCollisionError(msg)
+    # -1 is not a label of the table's fresh RangeIndex, so reindexing gives a null row.
+    gathered = table[list(names.values())].reset_index(drop=True).reindex(rows)
+    # Arrays, not series, so nothing aligns on an index: the rows are already in order.
+    return frame.assign(**{added: gathered[name].array for added, name in names.items()})
+
+
+def _str_list(provenance: Mapping[str, object], key: str) -> list[str]:
     """Return a provenance entry that must be a list of column names."""
-    value = result.provenance.get(key)
+    value = provenance.get(key)
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         msg = f"the result's provenance[{key!r}] is not a list of column names: {value!r}"
         raise AlignmentError(msg)
@@ -164,11 +212,11 @@ def _str_list(result: Coordinates, key: str) -> list[str]:
 
 
 def _match_ids(
-    frame: pd.DataFrame, result: Coordinates
+    frame: pd.DataFrame, provenance: Mapping[str, object], response_ids: NDArray[np.object_]
 ) -> tuple[NDArray[np.intp], NDArray[np.bool_]]:
     """Return, per frame row, its row in the result (0 if none) and whether it matched."""
-    id_columns = _str_list(result, "response_id_columns")
-    blank_ok = set(_str_list(result, "response_key_blank_ok"))
+    id_columns = _str_list(provenance, "response_id_columns")
+    blank_ok = set(_str_list(provenance, "response_key_blank_ok"))
     missing = [column for column in id_columns if column not in frame.columns]
     if missing or not id_columns:
         msg = f"the frame lacks the response id columns {missing or id_columns}; "
@@ -180,7 +228,7 @@ def _match_ids(
     usable = ~blank
     rows = np.flatnonzero(usable).tolist()
     check_unique(ids[usable].tolist(), rows, error=AlignmentError, describe=_describe_repeats)
-    position = {rid: i for i, rid in enumerate(result.labels[COL_RESPONSE_ID].tolist())}
+    position = {rid: i for i, rid in enumerate(response_ids.tolist())}
     index = np.zeros(n_rows, dtype=np.intp)
     matched = np.zeros(n_rows, dtype=bool)
     for row in rows:

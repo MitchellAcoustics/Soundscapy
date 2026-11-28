@@ -23,8 +23,10 @@ from soundscapy._model import (
 from soundscapy.datasets import isd
 from soundscapy.errors import AlignmentError, ColumnCollisionError
 from soundscapy.projection.project import project
+from soundscapy.survey.context import ContextJoinSettings, join_context
 from soundscapy.survey.mapping import SurveyMapping
 from soundscapy.survey.read import read_survey
+from soundscapy.tables import Table
 from soundscapy.workspace import attach
 from tests._helpers import COMPLETE, COMPLETE_B, LABELS, fake_frame, raw_mapping, write_csv
 
@@ -335,3 +337,66 @@ def test_attach_malformed_provenance_raises(column_coords, changes, match):
     broken = dataclasses.replace(column_coords, provenance={**column_coords.provenance, **changes})
     with pytest.raises(AlignmentError, match=match):
         attach(pd.DataFrame({"ID": ["a"]}), broken)
+
+
+# --- a per-response Table ----------------------------------------------------------------------
+
+CITIES = {"SanMarco": "Venice", "TateModern": "London"}
+
+
+@pytest.fixture(scope="module")
+def joined_cities(isd_survey):
+    table = pd.DataFrame({"LocationID": list(CITIES), "city": list(CITIES.values())})
+    return join_context(isd_survey, table, "location")
+
+
+def test_attach_a_joined_table_adds_its_columns_by_id(isd_survey, joined_cities, caplog):
+    # Reversed, so only alignment by id, not by position, puts each value on its row.
+    frame = isd_survey.data.iloc[::-1]
+    with caplog.at_level(logging.INFO, logger="soundscapy"):
+        out = attach(frame, joined_cities)
+    assert list(out.columns[:40]) == list(frame.columns)
+    assert list(out.columns[40:]) == ["ssp_LocationID", "ssp_city"]
+    assert list(out.index) == list(frame.index)
+    locations = frame["LocationID"].tolist()
+    assert out["ssp_LocationID"].tolist() == locations
+    assert out["ssp_city"].isna().tolist() == [name not in CITIES for name in locations]
+    assert out["ssp_city"].dropna().tolist() == [CITIES[n] for n in locations if n in CITIES]
+    message = _attach_log(caplog)
+    assert "aligned by id" in message
+    assert "1552 of 1552" in message
+
+
+def test_attach_a_table_never_overwrites(isd_survey, joined_cities):
+    with pytest.raises(ColumnCollisionError, match="ssp_city"):
+        attach(isd_survey.data.assign(ssp_city="x"), joined_cities)
+
+
+def test_attach_a_table_leaves_out_its_response_id_and_status_columns(isd_survey):
+    rows = slice(0, 3)
+    status = {name: ["x"] * 3 for name in (COL_INCLUDED, COL_REASONS, COL_FLAGS)}
+    frame = pd.DataFrame(
+        {"response_id": isd_survey.response_id[rows], **status, "who5_score": [60.0, 72.0, 48.0]}
+    )
+    table = Table(
+        frame=frame,
+        name="who5",
+        settings=ContextJoinSettings(level="location"),
+        provenance=isd_survey.provenance,
+    )
+    out = attach(isd_survey.data.iloc[rows], table)
+    assert list(out.columns[40:]) == ["ssp_who5_score"]
+    assert out["ssp_who5_score"].tolist() == [60.0, 72.0, 48.0]
+
+
+def test_attach_a_table_from_row_ids_by_position(tmp_path):
+    header = ",".join(("site", *LABELS))
+    path = write_csv(tmp_path, header, f"s1,{COMPLETE}", f"s2,{COMPLETE_B}", f"s1,{COMPLETE}")
+    survey = read_survey(path, _mapping({"location": "site"}))
+    assert survey.provenance["response_id_source"] == "row"
+    sites = pd.DataFrame({"site": ["s1", "s2"], "area_m2": [1.5, 2.5]})
+    joined = join_context(survey, sites, "location")
+    out = attach(pd.DataFrame({"note": ["x", "y", "z"]}), joined)
+    assert out["ssp_area_m2"].tolist() == [1.5, 2.5, 1.5]
+    with pytest.raises(AlignmentError, match=re.escape("2 rows; the survey has 3")):
+        attach(pd.DataFrame({"note": ["x", "y"]}), joined)
