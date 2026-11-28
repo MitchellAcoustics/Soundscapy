@@ -8,6 +8,7 @@ finished temporary file into place.
 from __future__ import annotations
 
 import contextlib
+import errno
 import math
 import os
 import re
@@ -261,7 +262,7 @@ def export(
         If the suffix is not ``.csv``, ``.xlsx`` or ``.parquet``. For Excel, also if a text
         cell, a column name included, holds a character Excel cannot store (a control
         character other than tab, line feed and carriage return, a lone surrogate, U+FFFE
-        or U+FFFF), a cell holds an infinite number, or an ``extra`` table's name cannot
+        or U+FFFF), a cell holds bytes or an infinite number, or an ``extra`` table's name cannot
         name a sheet: Excel allows 1 to 31 characters, none of them a backslash, slash,
         question mark, asterisk, colon, square bracket or a character a cell cannot store,
         no apostrophe at either end, and compares sheet names ignoring case, so the name
@@ -269,8 +270,9 @@ def export(
     OutputFileExistsError
         If the file, or for parquet its ``<stem>.json``, exists and ``overwrite`` is false.
     OutputFileLockedError
-        If a file cannot be written or replaced because of its permissions, as when it is
-        open in Excel on Windows; the hint suggests closing it.
+        If a file cannot be written or replaced because of its permissions: it is read-only
+        (refused on every system, before anything is moved), or open in Excel on Windows.
+        The hint suggests closing it or making it writable.
 
     References
     ----------
@@ -338,6 +340,7 @@ def replacing(path: Path) -> Generator[Path, None, None]:
     temp = _beside(path, "tmp")
     try:
         with _locked_as(path):
+            _refuse_read_only(path)
             yield temp
             temp.replace(path)
     finally:
@@ -375,7 +378,10 @@ def replacing_pair(table: Path, sidecar: Path) -> Generator[tuple[Path, Path], N
     """
     table_temp, sidecar_temp, backup = _beside(table, "tmp"), _beside(sidecar, "tmp"), None
     try:
+        with _locked_as(sidecar):
+            _refuse_read_only(sidecar)
         with _locked_as(table):
+            _refuse_read_only(table)
             yield table_temp, sidecar_temp
             if table.exists():
                 backup = _beside(table, "bak")
@@ -403,15 +409,26 @@ def _beside(path: Path, kind: str) -> Path:
     return path.with_name(f".{path.name}.{secrets.token_hex(8)}.{kind}")
 
 
+def _refuse_read_only(path: Path) -> None:
+    """Raise ``PermissionError`` if ``path`` exists and is read-only.
+
+    Windows refuses to replace a read-only file but lets it be renamed, which would let a
+    pair replacement move the old table aside and then fail; POSIX replaces it silently.
+    Refusing first gives the same answer on every system, before anything is moved.
+    """
+    if path.exists() and not os.access(path, os.W_OK):
+        raise PermissionError(errno.EACCES, "the file is read-only", os.fspath(path))
+
+
 @contextlib.contextmanager
 def _locked_as(path: Path) -> Generator[None, None, None]:
     """Raise a ``PermissionError`` in the block as ``OutputFileLockedError`` naming ``path``."""
     try:
         yield
     except PermissionError as err:
-        msg = f"{os.fspath(path)!r} cannot be written: it is open in another program, "
-        msg += "or its folder is not writable"
-        hint = "close the file, for example in Excel, and try again"
+        msg = f"{os.fspath(path)!r} cannot be written: it is read-only, open in another "
+        msg += "program, or its folder is not writable"
+        hint = "close the file, for example in Excel, or make it writable, and try again"
         raise OutputFileLockedError(msg, hint=hint) from err
 
 
@@ -510,6 +527,10 @@ def _add_sheet(book: Workbook, title: str, rows: Iterable[Sequence[object]]) -> 
                 where = _cell_name(title, header, row, column)
                 msg = f"{where} holds {value!r}; Excel cannot store an infinite number"
                 raise FileFormatError(msg)
+            if isinstance(value, bytes | bytearray):
+                where = _cell_name(title, header, row, column)
+                msg = f"{where} holds bytes; Excel stores text"
+                raise FileFormatError(msg, hint="decode the column to text first")
             # openpyxl refuses only some of these, and writes the rest into a file that
             # cannot be opened.
             forbidden = _NOT_XML.search(value) if isinstance(value, str) else None

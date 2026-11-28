@@ -140,6 +140,11 @@ def test_xlsx_writes_the_data_extra_settings_and_provenance_sheets(tmp_path):
             "cell A3 of sheet 'data'",
         ),
         (_table(pd.DataFrame({"x\uffff": [1.0]})), "cell A1 of sheet 'data'"),
+        # Bytes are not text: openpyxl would decode them and skip both checks above.
+        (
+            _table(pd.DataFrame({"b": pd.Series([b"ok", b"=1+1"], dtype=object)})),
+            "cell A2 of sheet 'data'",
+        ),
         (_table(pd.DataFrame({"a": [1.0], "b": [np.inf]})), "cell B2 of sheet 'data'"),
         (_table(extra={"x" * 40: _table(name="long")}), repr("x" * 40)),
         (_table(extra={"Settings": _table(name="clash")}), repr("Settings")),
@@ -149,6 +154,7 @@ def test_xlsx_writes_the_data_extra_settings_and_provenance_sheets(tmp_path):
         "noncharacter",
         "lone-surrogate",
         "noncharacter-in-header",
+        "bytes",
         "infinity",
         "long-sheet-name",
         "repeated-sheet-name",
@@ -158,6 +164,23 @@ def test_xlsx_refuses_what_excel_cannot_store(tmp_path, table, named):
     with pytest.raises(FileFormatError, match=re.escape(named)):
         export(table, tmp_path / "x.xlsx")
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0, reason="root may write a read-only file"
+)
+@pytest.mark.parametrize("suffix", [".csv", ".xlsx", ".parquet"])
+def test_a_read_only_target_is_refused_and_left_as_it_was(tmp_path, suffix):
+    target = tmp_path / f"x{suffix}"
+    export(_table(), target)
+    target.chmod(0o444)  # read-only; on Windows this sets the read-only attribute
+    try:
+        before = _contents(tmp_path)
+        with pytest.raises(OutputFileLockedError, match=re.escape(repr(str(target)))):
+            export(_table(pd.DataFrame({"n": [9.0]}), name="other"), target, overwrite=True)
+        assert _contents(tmp_path) == before
+    finally:
+        target.chmod(0o644)
 
 
 @pytest.mark.parametrize(
