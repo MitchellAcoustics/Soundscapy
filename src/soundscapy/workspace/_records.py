@@ -16,8 +16,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
 from pydantic import Field, JsonValue, StrictInt, StrictStr, field_validator
 
 from soundscapy._frames import ColumnKind, frame_hash, new_frame
-from soundscapy._model import COL_RESPONSE_ID, FrozenModel, axis_column, dump_json
-from soundscapy.distribution.coordinates import Coordinates, OriginSegment
+from soundscapy._model import COL_RESPONSE_ID, FrozenModel, dump_json
+from soundscapy.distribution.coordinates import Coordinates, OriginSegment, _axis_columns
 from soundscapy.instrument import Circumplex
 from soundscapy.provenance import canonical_json
 from soundscapy.survey.read import ReadOptions, Survey
@@ -393,12 +393,11 @@ def run_sidecar(
         raise ValueError(msg)  # noqa: TRY004  # a malformed record, not a wrong argument type
     record = None
     if isinstance(result, Coordinates):
-        x_axis, y_axis = result.circumplex.axes
         record = CoordinatesRecord(
             circumplex=result.circumplex,
             origin=result.origin,
             labels=tuple(result.labels),
-            axes=(axis_column(x_axis.id), axis_column(y_axis.id)),
+            axes=_axis_columns(result),
         )
     return RunSidecar(
         format=SIDECAR_FORMAT,

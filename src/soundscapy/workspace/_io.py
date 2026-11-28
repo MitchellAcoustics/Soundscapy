@@ -19,7 +19,15 @@ from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 
-from soundscapy._frames import column_text, require_frame, with_columns, write_parquet
+from soundscapy._frames import (
+    check_new_columns,
+    column_text,
+    column_values,
+    gather_rows,
+    require_frame,
+    with_columns,
+    write_parquet,
+)
 from soundscapy._log import logger
 from soundscapy._model import (
     COL_ANGLE_SET,
@@ -29,13 +37,11 @@ from soundscapy._model import (
     COL_REASONS,
     COL_RESPONSE_ID,
     SSP_PREFIX,
-    axis_column,
     dump_json,
 )
-from soundscapy.distribution.coordinates import Coordinates
+from soundscapy.distribution.coordinates import Coordinates, _axis_columns
 from soundscapy.errors import (
     AlignmentError,
-    ColumnCollisionError,
     FileFormatError,
     OutputFileExistsError,
     OutputFileLockedError,
@@ -43,8 +49,8 @@ from soundscapy.errors import (
     _shown,
 )
 from soundscapy.provenance import canonical_json
-from soundscapy.survey._ids import _id_text, check_unique, join_id_parts
-from soundscapy.survey.context import RESPONSE_ID, _nullable_dtypes
+from soundscapy.survey._ids import _id_text, check_unique, join_id_parts, row_positions
+from soundscapy.survey.context import RESPONSE_ID
 from soundscapy.tables import Table
 from soundscapy.workspace._records import plain_json, result_frame, run_sidecar, sidecar_text
 
@@ -189,10 +195,10 @@ def attach(frame: pd.DataFrame, result: Coordinates | Table) -> pd.DataFrame:
 
 def _coordinate_columns(result: Coordinates) -> dict[str, NDArray[Any]]:
     """Return the columns ``attach`` adds for a ``Coordinates``, by added name."""
-    x_axis, y_axis = result.circumplex.axes
+    x_column, y_column = _axis_columns(result)
     return {
-        axis_column(x_axis.id): result.xy[:, 0],
-        axis_column(y_axis.id): result.xy[:, 1],
+        x_column: result.xy[:, 0],
+        y_column: result.xy[:, 1],
         **{name: result.labels[name] for name in _LABELS},
     }
 
@@ -202,12 +208,8 @@ def _with_table_columns(
 ) -> pd.DataFrame:
     """Return ``frame`` with a table's columns added, prefixed; row ``-1`` gives nulls."""
     names = {f"{SSP_PREFIX}{name}": name for name in table.columns if name not in _NOT_ATTACHED}
-    clashes = [name for name in names if name in frame.columns]
-    if clashes:
-        msg = f"columns {clashes} are already in the frame; rename or drop them first"
-        raise ColumnCollisionError(msg)
-    # -1 is not a label of the table's fresh RangeIndex, so reindexing gives a null row.
-    gathered = _nullable_dtypes(table[list(names.values())]).reset_index(drop=True).reindex(rows)
+    check_new_columns(frame, names)
+    gathered = gather_rows(table[list(names.values())], rows)
     # Arrays, not series, so nothing aligns on an index: the rows are already in order.
     return frame.assign(**{added: gathered[name].array for added, name in names.items()})
 
@@ -232,19 +234,15 @@ def _match_ids(
         msg = f"the frame lacks the response id columns {missing or id_columns}; "
         msg += f"the result's ids were built from {id_columns}"
         raise AlignmentError(msg, hint="attach to survey.data, which always aligns")
-    n_rows = len(frame)
     parts = {column: _id_text(frame, column) for column in id_columns}
     ids, blank = join_id_parts(parts, blank_ok)
     usable = ~blank
-    rows = np.flatnonzero(usable).tolist()
-    check_unique(ids[usable].tolist(), rows, error=AlignmentError, describe=_describe_repeats)
-    position = {rid: i for i, rid in enumerate(response_ids.tolist())}
-    index = np.zeros(n_rows, dtype=np.intp)
-    matched = np.zeros(n_rows, dtype=bool)
-    for row in rows:
-        hit = position.get(ids[row])
-        if hit is not None:
-            index[row], matched[row] = hit, True
+    usable_ids, rows = ids[usable].tolist(), np.flatnonzero(usable).tolist()
+    check_unique(usable_ids, rows, error=AlignmentError, describe=_describe_repeats)
+    found = np.full(len(frame), -1, dtype=np.intp)
+    found[usable] = row_positions(usable_ids, response_ids.tolist())
+    matched = found >= 0
+    index = np.where(matched, found, 0)
     if not matched.any():
         msg = f"no frame row matches a response id of the result, built from {id_columns}"
         hint = f"check the id columns hold the survey's values; {_REREAD_REMEDY}"
@@ -594,13 +592,7 @@ def _frame_rows(frame: pd.DataFrame) -> Iterator[list[object]]:
     """Yield a frame's column names, then each row's values with ``None`` for a missing one."""
     names: list[object] = list(frame.columns)
     yield names
-    columns = []
-    for name in names:
-        series = frame[name]
-        missing = series.isna().to_list()
-        columns.append(
-            [None if gap else value for value, gap in zip(series.to_list(), missing, strict=True)]
-        )
+    columns = [column_values(frame, name) for name in names]
     yield from (list(row) for row in zip(*columns, strict=True))
 
 
@@ -636,25 +628,30 @@ def _add_sheet(book: Workbook, title: str, rows: Iterable[Sequence[object]]) -> 
         if row == 1:
             header = values
         for column, value in enumerate(values, start=1):
-            if isinstance(value, float) and not math.isfinite(value):
-                where = _cell_name(title, header, row, column)
-                msg = f"{where} holds {value!r}; Excel cannot store an infinite number"
-                raise FileFormatError(msg)
-            if isinstance(value, bytes | bytearray):
-                where = _cell_name(title, header, row, column)
-                msg = f"{where} holds bytes; Excel stores text"
-                raise FileFormatError(msg, hint="decode the column to text first")
-            # openpyxl refuses only some of these, and writes the rest into a file that
-            # cannot be opened.
-            forbidden = _NOT_XML.search(value) if isinstance(value, str) else None
-            if forbidden is not None:
-                where = _cell_name(title, header, row, column)
-                msg = f"{where} holds {_char_name(forbidden.group())}, which Excel cannot store"
-                raise FileFormatError(msg, hint="remove it from the text first")
+            problem = _cell_problem(value)
+            if problem is not None:
+                what, hint = problem
+                msg = f"{_cell_name(title, header, row, column)} holds {what}"
+                raise FileFormatError(msg, hint=hint)
             cell = sheet.cell(row=row, column=column)
             cell.value = value
             if isinstance(value, str):
                 cell.data_type = "s"  # text, never a formula ("=1+1") or an error ("#N/A")
+
+
+def _cell_problem(value: object) -> tuple[str, str] | None:
+    """Return what a cell holds that Excel cannot store, and the hint; ``None`` if nothing."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return f"{value!r}; Excel cannot store an infinite number", ""
+    if isinstance(value, bytes | bytearray):
+        return "bytes; Excel stores text", "decode the column to text first"
+    # openpyxl refuses only some of these, and writes the rest into a file that cannot be
+    # opened.
+    forbidden = _NOT_XML.search(value) if isinstance(value, str) else None
+    if forbidden is not None:
+        what = f"{_char_name(forbidden.group())}, which Excel cannot store"
+        return what, "remove it from the text first"
+    return None
 
 
 def _char_name(char: str) -> str:

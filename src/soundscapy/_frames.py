@@ -41,7 +41,7 @@ from soundscapy.errors import (
 from soundscapy.provenance import canonical_json, hash_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 
     import pyarrow as pa
     from numpy.typing import ArrayLike, DTypeLike, NDArray
@@ -54,10 +54,13 @@ __all__ = [
     "TextTable",
     "array_kind",
     "bool_mask",
+    "check_new_columns",
     "column_text",
+    "column_values",
     "columns_float",
     "float_column",
     "frame_hash",
+    "gather_rows",
     "new_frame",
     "numpy_column",
     "read_parquet",
@@ -133,7 +136,7 @@ def require_frame(obj: object) -> pd.DataFrame:
     return obj
 
 
-def _column(frame: pd.DataFrame, name: str) -> pd.Series:
+def _column(frame: pd.DataFrame, name: Hashable) -> pd.Series:
     """Return a column, raising a soundscapy error when it is missing."""
     if name not in frame.columns:
         msg = f"column {name!r} is not in the frame; it has {list(frame.columns)}"
@@ -232,13 +235,51 @@ def _value_text(value: object) -> str:
     return str(value)
 
 
-def _texts(series: pd.Series) -> list[str | None]:
-    """Return each value's text, with ``None`` for a null."""
+def _values(series: pd.Series) -> list[object | None]:
+    """Return each value in its Python form, with ``None`` for a null."""
     null = series.isna().to_list()
     return [
-        None if is_null else _value_text(value)
-        for value, is_null in zip(series.to_list(), null, strict=True)
+        None if is_null else value for value, is_null in zip(series.to_list(), null, strict=True)
     ]
+
+
+def _objects(series: pd.Series) -> NDArray[np.object_]:
+    """Return a column as a new object array of its own values, with ``None`` for a null.
+
+    For a column of ``str`` and nulls, these are the texts ``_texts()`` gives, found at once.
+    """
+    out = series.to_numpy(dtype=object, copy=True)
+    out[series.isna().to_numpy(dtype=np.bool_)] = None
+    return out
+
+
+def column_values(frame: pd.DataFrame, name: Hashable) -> list[object | None]:
+    """Read one column as Python values.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        A frame from ``require_frame()`` or read by soundscapy.
+    name : hashable
+        The column's name, as the frame holds it; it need not be text.
+
+    Returns
+    -------
+    list
+        One value per row, each in the Python form ``Series.to_list()`` gives it, with
+        ``None`` for every null (``None``, NaN, ``pd.NA`` or ``NaT``).
+
+    Raises
+    ------
+    MappingError
+        If the column is not in the frame.
+    """
+    return _values(_column(frame, name))
+
+
+def _texts(series: pd.Series) -> list[str | None]:
+    """Return each value's text, with ``None`` for a null."""
+    return [None if value is None else _value_text(value) for value in _values(series)]
 
 
 def column_text(frame: pd.DataFrame, name: str) -> NDArray[np.object_]:
@@ -331,10 +372,7 @@ def with_columns(
     """
     frame = require_frame(frame)
     n_rows = len(frame)
-    clashes = [name for name in columns if name in frame.columns]
-    if clashes:
-        msg = f"columns {clashes} are already in the frame; rename or drop them first"
-        raise ColumnCollisionError(msg)
+    check_new_columns(frame, columns)
     sized = {f"column {name!r}": values for name, values in columns.items()}
     if valid is not None:
         sized["valid"] = valid
@@ -344,6 +382,72 @@ def with_columns(
             raise ValueError(msg)
     added = {name: _added_column(values, valid, frame.index) for name, values in columns.items()}
     return frame.assign(**added)
+
+
+def check_new_columns(frame: pd.DataFrame, names: Iterable[str]) -> None:
+    """Refuse to add a column whose name is already in a frame.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        The frame the columns would be added to.
+    names : iterable of str
+        The names of the columns to add.
+
+    Raises
+    ------
+    ColumnCollisionError
+        If any of ``names`` is already a column of ``frame``; the message lists them.
+    """
+    clashes = [name for name in names if name in frame.columns]
+    if clashes:
+        msg = f"columns {clashes} are already in the frame; rename or drop them first"
+        raise ColumnCollisionError(msg)
+
+
+def gather_rows(
+    frame: pd.DataFrame, rows: NDArray[np.intp], *, one_null: bool = False
+) -> pd.DataFrame:
+    """Return the rows of a frame at the given positions, a null row for each ``-1``.
+
+    The frame's numpy boolean and integer columns come out as pandas' nullable
+    ``"boolean"`` and ``"Int64"`` dtypes, whether or not any row is null, so their dtype
+    does not depend on the data: gathering a null row would otherwise turn a numpy boolean
+    column into object (``True``, ``False`` and NaN), which ``write_parquet()`` refuses,
+    and an integer column into float64, which cannot hold every integer exactly. Every
+    other column keeps its dtype, with NaN in a float64 column.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        The frame; it is not changed, and its index is ignored.
+    rows : numpy.ndarray of intp
+        For each output row, the position of the frame row it takes, or ``-1`` for a null
+        row; a position may repeat.
+    one_null : bool, optional
+        Whether every null of an object column becomes ``None``; false by default. On
+        pandas 2.2 a text column is of object dtype, and a null row holds NaN beside any
+        ``None`` of the frame's own. Parquet stores one null, read back as ``None``, so with
+        ``one_null`` the gathered frame holds that one null too, and equals itself saved
+        and read back.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A new frame with one row per entry of ``rows`` and a ``RangeIndex``.
+    """
+    nullable = {
+        name: "boolean" if dtype.kind == "b" else "Int64"
+        for name, dtype in frame.dtypes.items()
+        if isinstance(dtype, np.dtype) and dtype.kind in "biu"
+    }
+    # -1 is not a label of the fresh RangeIndex, so reindexing gives a null row.
+    out = frame.astype(nullable).reset_index(drop=True).reindex(rows)
+    if one_null:
+        for name, dtype in out.dtypes.items():
+            if isinstance(dtype, np.dtype) and dtype.kind == "O":
+                out[name] = out[name].where(out[name].notna(), None)
+    return out.reset_index(drop=True)
 
 
 def bool_mask(mask: ArrayLike, n: int) -> NDArray[np.bool_]:
@@ -600,6 +704,12 @@ _DAMAGED_HINT: Final = "the file was changed or damaged after it was written; wr
 
 def _holds_text(series: pd.Series) -> bool:
     """Whether every non-null value of a column is a ``str``."""
+    if isinstance(series.dtype, pd.StringDtype):
+        return True
+    # pandas' own scan answers at once for the usual columns; "mixed" is not a refusal,
+    # since it is also the answer for str beside NaT, which counts as a null here.
+    if pd.api.types.infer_dtype(series, skipna=True) in {"string", "empty"}:
+        return True
     return all(isinstance(value, str) for value in series.dropna().to_list())
 
 
@@ -736,6 +846,11 @@ def array_kind(name: str, values: NDArray[Any]) -> ColumnKind:
 
 def _restored(column: pa.ChunkedArray, kind: ColumnKind) -> ArrayLike:
     """Rebuild one column from its parquet values and its kind."""
+    import pyarrow as pa
+
+    # Text and categories are built from Python values: a value damaged into bytes that are
+    # not UTF-8 then fails to decode (UnicodeDecodeError), which read_parquet reports, where
+    # pyarrow's own conversions to numpy and pandas raise a bare ArrowException.
     if isinstance(kind, CategoryColumn):
         return pd.Categorical(
             column.to_pylist(), categories=list(kind.categories), ordered=kind.ordered
@@ -753,7 +868,10 @@ def _restored(column: pa.ChunkedArray, kind: ColumnKind) -> ArrayLike:
         # The dtype this pandas gives a list of str: object on 2.2, str on 3. Built from
         # Python values, so a null stays a null on 2.2 too, where astype(str) gives "None".
         return pd.Series(column.to_pylist(), dtype=pd.Series([""]).dtype)
-    return pd.array(column.to_pylist(), dtype=kind.kind)
+    # Through pandas' nullable dtypes, never numpy: an integer above 2**53 is not exact in
+    # float64.
+    nullable = {pa.int64(): pd.Int64Dtype(), pa.bool_(): pd.BooleanDtype()}
+    return column.to_pandas(types_mapper=nullable.get).array
 
 
 def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) -> pd.DataFrame:
@@ -836,10 +954,8 @@ def numpy_column(frame: pd.DataFrame, column: ColumnKind) -> NDArray[Any]:
         return series.to_numpy(dtype=np.bool_)
     if column.kind == "float64":
         return _float_values(series)
-    if column.kind == "text":
-        out = np.empty(len(series), dtype=object)
-        out[:] = _texts(series)
-        return out
+    if column.kind == "text":  # restored as str and nulls only, so the values need no text
+        return _objects(series)
     msg = f"column {column.name!r} was saved as {column.kind!r} values, which do not read back "
     msg += "as the numpy array they were saved from; only bool, float64 and text arrays do"
     raise TypeError(msg)
@@ -848,7 +964,7 @@ def numpy_column(frame: pd.DataFrame, column: ColumnKind) -> NDArray[Any]:
 def _hash_chunks(frame: pd.DataFrame) -> Iterator[bytes]:
     """Yield the normalised byte stream of a frame (header, then column by column)."""
     dtypes: list[str] = []
-    bodies: list[Iterable[bytes]] = []
+    bodies: list[bytes] = []
     for name in frame.columns:
         series = frame[name]
         if _is_number(series):
@@ -856,18 +972,20 @@ def _hash_chunks(frame: pd.DataFrame) -> Iterator[bytes]:
             bits = values.view("<u8")
             bits[np.isnan(values)] = _QUIET_NAN
             dtypes.append("float64")
-            bodies.append([bits.tobytes()])
+            bodies.append(bits.tobytes())
         elif is_bool_dtype(series.dtype) and not series.isna().any():
             dtypes.append("bool")
-            bodies.append([series.to_numpy(dtype=bool).astype(np.uint8).tobytes()])
+            bodies.append(series.to_numpy(dtype=bool).astype(np.uint8).tobytes())
         else:
             dtypes.append("string")
-            bodies.append(_text_bytes(_texts(series)))
+            # A StringDtype column holds str and nulls only, so its values are its texts.
+            stored_text = isinstance(series.dtype, pd.StringDtype)
+            texts = _objects(series).tolist() if stored_text else _texts(series)
+            bodies.append(b"".join(_text_bytes(texts)))
     header = {"columns": list(frame.columns), "dtypes": dtypes, "n_rows": len(frame)}
     yield canonical_json(header)
     yield b"\x00"
-    for body in bodies:
-        yield from body
+    yield from bodies
 
 
 def _text_bytes(texts: Iterable[str | None]) -> Iterator[bytes]:

@@ -151,13 +151,8 @@ class Coordinates:
             The label columns, then ``ssp_<axis id>`` for the x and the y axis (for
             example ``ssp_ISOPleasant`` and ``ssp_ISOEventful``).
         """
-        x_axis, y_axis = self.circumplex.axes
-        columns = {
-            **self.labels,
-            axis_column(x_axis.id): self.xy[:, 0],
-            axis_column(y_axis.id): self.xy[:, 1],
-        }
-        return new_frame(columns)
+        x_column, y_column = _axis_columns(self)
+        return new_frame({**self.labels, x_column: self.xy[:, 0], y_column: self.xy[:, 1]})
 
     def select(self, mask: ArrayLike) -> Coordinates:
         """Return the rows where ``mask`` is true.
@@ -240,6 +235,12 @@ def _id_columns(coords: Coordinates) -> dict[str, str]:
         msg = f'provenance["id_columns"] must be a mapping, got {type(recorded).__name__}'
         raise TypeError(msg)
     return {str(role): str(column) for role, column in recorded.items()}
+
+
+def _axis_columns(coords: Coordinates) -> tuple[str, str]:
+    """Return the names of the x and the y column, ``ssp_<axis id>`` for each axis."""
+    x_axis, y_axis = coords.circumplex.axes
+    return axis_column(x_axis.id), axis_column(y_axis.id)
 
 
 def valid_mask(coords: Coordinates) -> NDArray[np.bool_]:

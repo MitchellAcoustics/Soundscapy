@@ -13,7 +13,14 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 
 import numpy as np
 
-from soundscapy._frames import frame_hash, new_frame, read_text_table, require_frame
+from soundscapy._frames import (
+    TextTable,
+    frame_hash,
+    gather_rows,
+    new_frame,
+    read_text_table,
+    require_frame,
+)
 from soundscapy._log import logger
 from soundscapy._model import COL_RESPONSE_ID, SSP_PREFIX, FrozenModel, validate
 from soundscapy.distribution.coordinates import Coordinates, _id_columns
@@ -28,7 +35,7 @@ from soundscapy.errors import (
     _shown,
 )
 from soundscapy.provenance import envelope, hash_file
-from soundscapy.survey._ids import _id_text, check_unique
+from soundscapy.survey._ids import _id_text, check_unique, row_positions
 from soundscapy.survey.read import ReadOptions, Survey, _resolve
 from soundscapy.tables import Table
 
@@ -36,7 +43,7 @@ if TYPE_CHECKING:
     import pandas as pd
     from numpy.typing import NDArray
 
-__all__ = ["RESPONSE_ID", "ContextJoinSettings", "join_context"]
+__all__ = ["RESPONSE_ID", "ContextJoinSettings", "join_context", "read_table_file"]
 
 RESPONSE_ID: Final = "response_id"
 """The column of a per-response ``Table`` that holds each row's response id."""
@@ -152,11 +159,8 @@ def join_context(
     frame, row_names, table_hash = _read_table(table)
     _check_columns(frame, key_column, role)
     rows = _table_rows(frame, key_column, keys, role, row_names)
-    # -1 is not a label of the table's fresh RangeIndex, so reindexing gives a null row.
-    others = _nullable_dtypes(frame.drop(columns=key_column)).reset_index(drop=True).reindex(rows)
-    others = _one_null(others)
-    joined = new_frame({RESPONSE_ID: response_ids, key_column: keys})
-    joined = joined.join(others.reset_index(drop=True))
+    others = gather_rows(frame.drop(columns=key_column), rows, one_null=True)
+    joined = new_frame({RESPONSE_ID: response_ids, key_column: keys}).join(others)
     notes, summary = _unmatched(keys, rows, role)
     logger.info("join_context: %s table; %s", role, summary)
     carried: dict[str, Any] = {key: data.provenance[key] for key in _CARRIED}
@@ -205,17 +209,51 @@ def _read_table(table: object) -> tuple[pd.DataFrame, list[str], str]:
         frame = require_frame(table)
         names = [f"index label {label!r}" for label in frame.index.tolist()]
         return frame, names, frame_hash(frame)
-    path = Path(table)
+    text, file_hash = read_table_file(Path(table), suffix_hint=_SUFFIX_HINT, utf8_hint=_UTF8_HINT)
+    names = [f"row {number}" for number in text.row_numbers.tolist()]
+    return text.frame, names, file_hash
+
+
+def read_table_file(path: Path, *, suffix_hint: str, utf8_hint: str) -> tuple[TextTable, str]:
+    """Read a location or session table file as ``join_context()`` reads one, and hash it.
+
+    The file is read as UTF-8 with every cell as text, its delimiter told by its suffix:
+    ``.csv`` comma-separated, ``.tsv`` tab-separated, in any letter case. Its hash is taken
+    before the read, so a change during the read shows in a later hash of the file.
+
+    Parameters
+    ----------
+    path : pathlib.Path
+        The file.
+    suffix_hint : str
+        The hint of the ``FileFormatError`` raised for a suffix that is neither.
+    utf8_hint : str
+        The hint of the ``EncodingError`` raised for a file that is not UTF-8 text.
+
+    Returns
+    -------
+    table : TextTable
+        The file's records.
+    file_hash : str
+        The ``h1`` hash of the file's bytes, as they were before the read.
+
+    Raises
+    ------
+    FileFormatError
+        If the suffix is neither ``.csv`` nor ``.tsv``, or the file is malformed.
+    EncodingError
+        If the file is not UTF-8 text.
+    """
     try:
         options = _resolve(ReadOptions(), path)
     except FileFormatError as err:
-        raise FileFormatError(str(err), hint=_SUFFIX_HINT) from err
+        raise FileFormatError(str(err), hint=suffix_hint) from err
+    file_hash = hash_file(path)
     try:
-        text = read_text_table(path, encoding=options.encoding, delimiter=options.delimiter)
+        table = read_text_table(path, encoding=options.encoding, delimiter=options.delimiter)
     except EncodingError as err:
-        raise EncodingError(str(err), hint=_UTF8_HINT) from err
-    names = [f"row {number}" for number in text.row_numbers.tolist()]
-    return text.frame, names, hash_file(path)
+        raise EncodingError(str(err), hint=utf8_hint) from err
+    return table, file_hash
 
 
 def _check_columns(frame: pd.DataFrame, key_column: str, role: str) -> None:
@@ -230,37 +268,6 @@ def _check_columns(frame: pd.DataFrame, key_column: str, role: str) -> None:
         msg += f"{RESPONSE_ID!r} holds the response ids, and names starting with "
         msg += f"{SSP_PREFIX!r} are reserved for the columns soundscapy derives"
         raise ColumnCollisionError(msg, hint="rename them in the table")
-
-
-def _nullable_dtypes(frame: pd.DataFrame) -> pd.DataFrame:
-    """Return ``frame`` with its numpy boolean and integer columns in nullable dtypes.
-
-    Reindexing with a row that is not there turns a numpy boolean column into object
-    (``True``, ``False`` and NaN), which ``write_parquet()`` refuses, and an integer column
-    into float64, which cannot hold every integer exactly. pandas' ``"boolean"`` and
-    ``"Int64"`` hold ``pd.NA`` instead. The columns are cast whether or not a row turns out
-    to be missing, so their dtype does not depend on the data.
-    """
-    nullable = {
-        name: "boolean" if dtype.kind == "b" else "Int64"
-        for name, dtype in frame.dtypes.items()
-        if isinstance(dtype, np.dtype) and dtype.kind in "biu"
-    }
-    return frame.astype(nullable)
-
-
-def _one_null(frame: pd.DataFrame) -> pd.DataFrame:
-    """Return ``frame`` with every null of an object column as ``None``.
-
-    On pandas 2.2 a text column is of object dtype, and reindexing gives an unmatched row
-    NaN beside any ``None`` of the user's own. Parquet stores one null, read back as
-    ``None``, so the joined table holds that one null too and a saved run equals it.
-    """
-    out = frame.copy()
-    for name, dtype in frame.dtypes.items():
-        if isinstance(dtype, np.dtype) and dtype.kind == "O":
-            out[name] = frame[name].where(frame[name].notna(), None)
-    return out
 
 
 def _table_rows(
@@ -295,8 +302,7 @@ def _table_rows(
         describe=describe,
         hint=f"keep one row per {role} in the table",
     )
-    where = {key: row for row, key in enumerate(table_keys)}
-    return np.array([where.get(key, -1) for key in keys.tolist()], dtype=np.intp)
+    return row_positions(keys.tolist(), table_keys)
 
 
 def _unmatched(

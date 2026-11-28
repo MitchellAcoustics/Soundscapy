@@ -17,10 +17,10 @@ from soundscapy.errors import (
     ProjectEntryExistsError,
 )
 from soundscapy.provenance import hash_file
+from soundscapy.survey import context
 from soundscapy.survey.context import join_context
 from soundscapy.survey.mapping import SurveyMapping
 from soundscapy.workspace import (
-    _project,
     add_dataset,
     add_table,
     context_table,
@@ -172,7 +172,7 @@ def test_add_table_does_not_read_settings_toml(root, tmp_path, settings):
 def test_a_table_changed_while_being_added_is_refused(root, tmp_path, monkeypatch):
     source = _table(tmp_path)
     checked = hash_file(source)
-    read = _project.read_text_table  # the read the change must follow
+    read = context.read_text_table  # the read the change must follow
 
     def read_then_edit(*args, **kwargs):
         table = read(*args, **kwargs)
@@ -180,7 +180,7 @@ def test_a_table_changed_while_being_added_is_refused(root, tmp_path, monkeypatc
             handle.write(b"C,Paris\n")
         return table
 
-    monkeypatch.setattr(_project, "read_text_table", read_then_edit)
+    monkeypatch.setattr(context, "read_text_table", read_then_edit)
     before = project_files(root)
     with pytest.raises(DataIntegrityError, match=re.escape(repr(str(source)))) as err:
         add_table(root, "small", "location", source)

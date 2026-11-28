@@ -19,12 +19,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
 from soundscapy import _data
-from soundscapy._frames import read_text_table
 from soundscapy._model import _UNSET, _Unset, from_toml, to_toml, validate, versioned_label
 from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
-    EncodingError,
     FileFormatError,
     MappingError,
     ProjectEntryExistsError,
@@ -37,13 +35,12 @@ from soundscapy.instrument.circumplex import Circumplex
 from soundscapy.instrument.lookup import Instruments, ProjectContext, read_circumplex
 from soundscapy.profiles import DEFAULT_PROFILE, read_settings_file
 from soundscapy.provenance import hash_bytes, hash_file
-from soundscapy.survey.context import ContextJoinSettings
+from soundscapy.survey.context import ContextJoinSettings, read_table_file
 from soundscapy.survey.mapping import SurveyMapping, _read_mapping, _write_mapping
 from soundscapy.survey.read import (
     ReadOptions,
     _read_options,
     _read_survey,
-    _resolve,
     resolve_import_settings,
 )
 from soundscapy.workspace._io import replacing
@@ -111,8 +108,6 @@ _FILE_NAME_HINT: Final = (
     "with '-' in place of ':', then add it again"
 )
 _CHANGED_HINT: Final = "add it again once no other program is writing to it"
-# The stored suffix of a context table, by the format its suffix gave it.
-_TABLE_SUFFIXES: Final[Mapping[str, Literal[".csv", ".tsv"]]] = {"csv": ".csv", "tsv": ".tsv"}
 # Inside a project no read takes settings keywords: on_scale_violation comes from settings.toml.
 _SCALE_HINT: Final = (
     "add a missing_values code for a value that means no answer, or set coding.offset to "
@@ -512,14 +507,17 @@ def add_table(
         hint = f"map the {role} column under [ids] in {os.fspath(mapping_path)!r}"
         raise MappingError(msg, hint=hint)
     source = Path(path)
-    header, suffix, checked = _table_header(source)
+    # Hashed before it is read, so a change during the read shows in the copy's hash.
+    text, checked = read_table_file(source, suffix_hint=_TABLE_SUFFIX_HINT, utf8_hint=_UTF8_HINT)
+    header = [str(column) for column in text.frame.columns]
     if key not in header:
         msg = f"the {role} table {os.fspath(source)!r} has no column {key!r}, the {role} id "
         msg += f"column of the dataset's mapping; its columns: {header}"
         raise MappingError(msg, hint=f"name the table's {role} column {key!r}")
     data = source.read_bytes()
-    table = ContextTableRecord(
-        suffix=suffix, hash=_unchanged(source, data, checked, what=f"{role} table")
+    suffix = source.suffix.lower()  # ".csv" or ".tsv", the suffixes read_table_file reads
+    table = ContextTableRecord.model_validate(
+        {"suffix": suffix, "hash": _unchanged(source, data, checked, what=f"{role} table")}
     )
     entry = manifest.datasets[stored]
     listed = DatasetEntry(raw_hash=entry.raw_hash, context={**entry.context, role: table.hash})
@@ -953,22 +951,3 @@ def _record(root: Path, dataset: str) -> DatasetRecord:
     """Read a listed dataset's record, ``dataset.toml``."""
     path = root / dataset_file(dataset)
     return read_toml(path, DatasetRecord, what=f"dataset record {os.fspath(path)!r}")
-
-
-def _table_header(source: Path) -> tuple[list[str], Literal[".csv", ".tsv"], str]:
-    """Return a context table's header, the suffix it is stored with and the hash it was read at.
-
-    The file is read as ``join_context()`` reads one: UTF-8, its delimiter told by its suffix.
-    Its hash is taken before the read, so a change during the read shows in the copy's hash.
-    """
-    try:
-        options = _resolve(ReadOptions(), source)
-    except FileFormatError as err:
-        raise FileFormatError(str(err), hint=_TABLE_SUFFIX_HINT) from err
-    checked = hash_file(source)
-    try:
-        table = read_text_table(source, encoding=options.encoding, delimiter=options.delimiter)
-    except EncodingError as err:
-        raise EncodingError(str(err), hint=_UTF8_HINT) from err
-    header = [str(column) for column in table.frame.columns]
-    return header, _TABLE_SUFFIXES[options.format], checked

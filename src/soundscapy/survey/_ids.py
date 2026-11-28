@@ -10,7 +10,7 @@ import numpy as np
 from soundscapy._frames import column_text, float_column
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Mapping, Sequence
+    from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
     import pandas as pd
     from numpy.typing import NDArray
@@ -104,6 +104,27 @@ def check_unique(
     repeated = [(value, numbers) for value, numbers in where.items() if len(numbers) > 1]
     if repeated:
         raise error(describe(repeated), hint=hint)
+
+
+def row_positions(wanted: Iterable[str], ids: Iterable[str]) -> NDArray[np.intp]:
+    """Return where each wanted id is among some ids.
+
+    Parameters
+    ----------
+    wanted : iterable of str
+        The ids to look up.
+    ids : iterable of str
+        The ids to find them among, one per row; check them with ``check_unique()`` first
+        when a repeat matters, since a repeated id is found at its last row.
+
+    Returns
+    -------
+    numpy.ndarray of intp
+        Per wanted id, the position of its row among ``ids``, or ``-1`` when it is not
+        there.
+    """
+    where = {rid: row for row, rid in enumerate(ids)}
+    return np.array([where.get(rid, -1) for rid in wanted], dtype=np.intp)
 
 
 def _id_text(frame: pd.DataFrame, column: str) -> NDArray[np.object_]:
