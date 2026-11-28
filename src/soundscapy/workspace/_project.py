@@ -1,22 +1,26 @@
-"""Creating a project folder, and keeping datasets and their context tables in it.
+"""Creating a project folder, and keeping datasets, context tables and instruments in it.
 
 ``init_project`` creates the folder. ``add_dataset`` copies a survey's raw export and its
 mapping in, and ``open_dataset`` reads them back; ``add_table`` keeps a location or session
 table beside a dataset, and ``context_table`` hands it to ``join_context`` once its bytes
-check. A survey is always read under the project's ``settings.toml`` as it stands at that
-moment, and carries that file as its project context.
+check. ``register_angle_set`` and ``register_circumplex`` copy a user's angle set or
+circumplex file in, so that everything read or projected in the project can name it. A
+survey is always read under the project's ``settings.toml`` as it stands at that moment,
+and carries that file and the project's registered instruments as its project context.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import importlib.metadata
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
+from soundscapy import _data
 from soundscapy._frames import read_text_table
-from soundscapy._model import _UNSET, _Unset, to_toml, validate
+from soundscapy._model import _UNSET, _Unset, from_toml, to_toml, validate, versioned_label
 from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
@@ -28,7 +32,9 @@ from soundscapy.errors import (
     RunExistsError,
     ScaleViolationError,
 )
-from soundscapy.instrument.lookup import Instruments, ProjectContext
+from soundscapy.instrument.angles import AngleSet, read_angle_set
+from soundscapy.instrument.circumplex import Circumplex
+from soundscapy.instrument.lookup import Instruments, ProjectContext, read_circumplex
 from soundscapy.profiles import DEFAULT_PROFILE, read_settings_file
 from soundscapy.provenance import hash_bytes, hash_file
 from soundscapy.survey.context import ContextJoinSettings
@@ -49,7 +55,9 @@ from soundscapy.workspace._layout import (
     OS_METADATA_FILES,
     PROJECT_FILE,
     SETTINGS_FILE,
+    angle_set_file,
     check_name,
+    circumplex_file,
     context_file,
     dataset_dir,
     dataset_file,
@@ -65,6 +73,7 @@ from soundscapy.workspace._records import (
     DatasetRecord,
     Manifest,
     ProjectFile,
+    RegisteredFile,
 )
 from soundscapy.workspace._runs import prepare_run, stage_run
 from soundscapy.workspace._settings import save_settings
@@ -78,12 +87,20 @@ from soundscapy.workspace._store import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
     from pathlib import PurePosixPath
 
     from soundscapy.survey.read import Survey
 
-__all__ = ["add_dataset", "add_table", "context_table", "init_project", "open_dataset"]
+__all__ = [
+    "add_dataset",
+    "add_table",
+    "context_table",
+    "init_project",
+    "open_dataset",
+    "register_angle_set",
+    "register_circumplex",
+]
 
 # A dataset keeps its status as the run "<dataset>-status".
 _STATUS_RUN: Final = "{dataset}-status"
@@ -109,6 +126,27 @@ _TABLE_SUFFIX_HINT: Final = (
 _UTF8_HINT: Final = (
     "re-save the table as UTF-8 text (in Excel: Save As, CSV UTF-8); a project keeps UTF-8 "
     "tables only"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Kind:
+    """What registering and looking up differ in, between angle sets and circumplexes."""
+
+    what: str
+    # The manifest's list of the registered files.
+    field: Literal["angle_sets", "circumplexes"]
+    # The folder under soundscapy's shipped data that holds the shipped ones.
+    shipped: str
+    file: Callable[[str, str], PurePosixPath]
+    register: str
+
+
+_ANGLE_SET: Final = _Kind(
+    "angle set", "angle_sets", "angle_sets", angle_set_file, "register_angle_set"
+)
+_CIRCUMPLEX: Final = _Kind(
+    "circumplex", "circumplexes", "circumplexes", circumplex_file, "register_circumplex"
 )
 
 
@@ -243,7 +281,8 @@ def add_dataset(
         If ``project`` is not a project, or ``name`` is longer than 57 characters or breaks
         the name rule.
     ProjectEntryExistsError
-        If the project holds a dataset of that name.
+        If the project holds a dataset of that name, or registers the circumplex the
+        mapping names under a label this soundscapy also ships.
     RunExistsError
         If the project holds a run named ``<name>-status``, which the status would replace.
     TypeError
@@ -255,8 +294,9 @@ def add_dataset(
         ``on_scale_violation = "exclude"`` under ``[import]``; the hint names that setting,
         which applies to every dataset in the project.
     DataIntegrityError
-        If the export changed between being read and being copied; the message names it
-        and both hashes.
+        If the export changed between being read and being copied, or the registered
+        circumplex the mapping names no longer has its registered bytes; the message names
+        the file and both hashes.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program.
     FileFormatError
@@ -295,7 +335,7 @@ def add_dataset(
         msg += f"data frames are not supported, got {type(source).__name__}"
         raise TypeError(msg)
     _check_export_name(Path(source))
-    context = _project_context(root)
+    context = _project_context(root, manifest)
     resolved = _mapping(mapping, context.instruments)
     survey = _read(Path(source), resolved, _read_options(read_options), context)
     data = Path(source).read_bytes()
@@ -356,8 +396,12 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
     DataReferenceError
         If the project holds no dataset of that name; the message lists the datasets.
     DataIntegrityError
-        If the raw file's bytes changed since the dataset was added; the message names the
-        file and both hashes.
+        If the raw file's bytes changed since the dataset was added, or the registered
+        circumplex the mapping names no longer has its registered bytes; the message names
+        the file and both hashes.
+    ProjectEntryExistsError
+        If the project registers the circumplex the mapping names under a label this
+        soundscapy also ships.
     SettingsError
         If ``settings.toml`` is invalid.
     ScaleViolationError
@@ -378,7 +422,7 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
     record = _record(root, dataset)
     raw = root / raw_file(dataset, record.source)
     read_checked(raw, record.raw_hash, what="raw file")
-    context = _project_context(root)
+    context = _project_context(root, manifest)
     mapping = _read_mapping(root / mapping_file(dataset), instruments=context.instruments)
     return _read(raw, mapping, record.read_options, context)
 
@@ -425,7 +469,9 @@ def add_table(
     DataReferenceError
         If the project holds no dataset of that name; the message lists the datasets.
     ProjectEntryExistsError
-        If the dataset holds a table for ``level`` and ``overwrite`` is false.
+        If the dataset holds a table for ``level`` and ``overwrite`` is false, or the
+        project registers the circumplex the mapping names under a label this soundscapy
+        also ships.
     MappingError
         If the dataset's mapping names no column for ``level``, or the table has no such
         column; the message names the role or the column. Also if ``mapping.toml`` is
@@ -436,8 +482,9 @@ def add_table(
     EncodingError
         If the file is not UTF-8 text; the hint says to re-save it as UTF-8.
     DataIntegrityError
-        If the file changed between its key column being checked and its being copied; the
-        message names it and both hashes.
+        If the file changed between its key column being checked and its being copied, or
+        the registered circumplex the mapping names no longer has its registered bytes; the
+        message names the file and both hashes.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program.
 
@@ -457,7 +504,7 @@ def add_table(
         msg = f"the dataset {stored!r} already holds a {role!r} table"
         raise ProjectEntryExistsError(msg, hint="pass overwrite=True to replace it")
     mapping_path = root / mapping_file(stored)
-    mapping = _read_mapping(mapping_path, instruments=_project_instruments(root))
+    mapping = _read_mapping(mapping_path, instruments=_RegisteredInstruments(root, manifest))
     key = getattr(mapping.ids, role)
     if not key:
         msg = f"cannot add a {role} table to the dataset {stored!r}: its mapping names no "
@@ -538,6 +585,169 @@ def context_table(
     return path
 
 
+def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[str]) -> None:
+    """Copy a user's angle set file into a project, so its datasets can be projected with it.
+
+    The file is validated as ``read_angle_set()`` reads it, then copied byte for byte to
+    ``angle_sets/<name>/<version>.toml``, under the name and version it declares, and its
+    hash recorded in the manifest, in one change to the project: if anything fails, the
+    project is left as it was. A projection of a survey opened from the project can then
+    name the set as ``"<name>@<version>"``: a set passed in ``angle_sets=`` comes first,
+    then the project's registered sets, then the shipped ones. Each time a projection names
+    it, the stored file is checked against the recorded hash. ``angle_set()`` never sees
+    it. The set may be for a circumplex the project registers; whether it matches the
+    survey's circumplex and its number of positions is checked when it is used.
+
+    Parameters
+    ----------
+    project : str or os.PathLike
+        The project folder.
+    path : str or os.PathLike
+        The angle set file, UTF-8 TOML in the shipped format. Its ``name`` and ``version``
+        must each be 1 to 64 ASCII letters, digits, ``.``, ``_`` or ``-``, starting with a
+        letter or digit, since they name its folder and file in the project.
+
+    Raises
+    ------
+    ProjectFormatError
+        If ``project`` is not a project, or the set's name or version breaks the name rule.
+    DataReferenceError
+        If the file does not exist.
+    SettingsError
+        If the file is not valid TOML or fails validation; the message names the file.
+    ProjectEntryExistsError
+        If soundscapy ships an angle set or a circumplex of the set's name, in any version
+        (the message names the shipped label); or if the project registers the same label,
+        the same after case-folding, from a file with other bytes (the message names both
+        hashes). Registering the same bytes again changes nothing.
+    DataIntegrityError
+        If the file changed between being read and being copied; the message names it and
+        both hashes.
+    OutputFileLockedError
+        If a file in the project cannot be replaced because it is open in another program.
+
+    References
+    ----------
+    Spec 6.18: ``register_angle_set`` validates the file and copies it to
+    ``angle_sets/<name>/<version>.toml``.
+    """
+    root = Path(project)
+    manifest = read_project(root)[1]
+    source = Path(path)
+    checked = _hash_before_read(source)
+    _register(root, manifest, _ANGLE_SET, read_angle_set(source), source, checked)
+
+
+def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike[str]) -> None:
+    """Copy a user's circumplex file into a project, so its datasets' mappings can name it.
+
+    The file is validated as ``read_circumplex()`` reads it, then copied byte for byte to
+    ``circumplexes/<name>/<version>.toml``, under the name and version it declares, and its
+    hash recorded in the manifest, in one change to the project: if anything fails, the
+    project is left as it was. A mapping read in the project (by ``add_dataset`` or
+    ``open_dataset``) can then name it as its ``instrument`` and ``instrument_version``: the
+    project's registered circumplexes come first, then the shipped ones. Each time a
+    mapping names it, the stored file is checked against the recorded hash.
+    ``circumplex()`` never sees it.
+
+    Parameters
+    ----------
+    project : str or os.PathLike
+        The project folder.
+    path : str or os.PathLike
+        The circumplex file, UTF-8 TOML in the shipped format. Its ``name`` and ``version``
+        must each be 1 to 64 ASCII letters, digits, ``.``, ``_`` or ``-``, starting with a
+        letter or digit, since they name its folder and file in the project.
+
+    Raises
+    ------
+    ProjectFormatError
+        If ``project`` is not a project, or the circumplex's name or version breaks the
+        name rule.
+    DataReferenceError
+        If the file does not exist.
+    SettingsError
+        If the file is not valid TOML or fails validation; the message names the file.
+    ProjectEntryExistsError
+        If soundscapy ships a circumplex or an angle set of the circumplex's name, in any
+        version (the message names the shipped label); or if the project registers the
+        same label, the same after case-folding, from a file with other bytes (the message
+        names both hashes). Registering the same bytes again changes nothing.
+    DataIntegrityError
+        If the file changed between being read and being copied; the message names it and
+        both hashes.
+    OutputFileLockedError
+        If a file in the project cannot be replaced because it is open in another program.
+
+    References
+    ----------
+    Spec 6.18: a project's ``circumplexes/<name>/<version>.toml`` are looked up before the
+    shipped circumplexes.
+    """
+    root = Path(project)
+    manifest = read_project(root)[1]
+    source = Path(path)
+    checked = _hash_before_read(source)
+    _register(root, manifest, _CIRCUMPLEX, read_circumplex(source), source, checked)
+
+
+def _hash_before_read(source: Path) -> str:
+    """Return a file's hash before it is read, so a change during the read shows in its copy.
+
+    A path that is not a file has none; the reader then raises its own error, naming it.
+    """
+    return hash_file(source) if source.is_file() else ""
+
+
+def _register(
+    root: Path,
+    manifest: Manifest,
+    kind: _Kind,
+    found: AngleSet | Circumplex,
+    source: Path,
+    checked: str,
+) -> None:
+    """Copy a validated file into the project under its label, unless the label is refused."""
+    check_name(found.name, what=kind.what)
+    check_name(found.version, what=f"{kind.what} version")
+    label = versioned_label(found.name, found.version)
+    shipped = _shipped_named(found.name)
+    if shipped:
+        msg = f"the {kind.what} {label!r} cannot be registered: soundscapy ships "
+        msg += f"{', '.join(shipped)}, and a registered name may not be a shipped one, in "
+        msg += "any version"
+        raise ProjectEntryExistsError(
+            msg, hint="change the name the file declares to one soundscapy does not ship"
+        )
+    data = source.read_bytes()
+    digest = _unchanged(source, data, checked, what=f"{kind.what} file")
+    registered: tuple[RegisteredFile, ...] = getattr(manifest, kind.field)
+    entries = {versioned_label(entry.name, entry.version): entry for entry in registered}
+    existing = existing_name(label, entries)
+    if existing is not None:
+        if entries[existing].hash == digest:
+            return
+        msg = f"the project already registers the {kind.what} {existing!r} from a file with "
+        msg += f"hash {entries[existing].hash}; {os.fspath(source)!r}, which declares "
+        msg += f"{label!r}, has hash {digest}"
+        hint = "give the file a new version to register it beside the registered one"
+        raise ProjectEntryExistsError(msg, hint=hint)
+    entry = RegisteredFile(name=found.name, version=found.version, hash=digest)
+    with transaction(root) as txn:
+        txn.stage_file(kind.file(found.name, found.version)).write_bytes(data)
+        txn.commit(manifest.model_copy(update={kind.field: (*registered, entry)}))
+
+
+def _shipped_named(name: str) -> list[str]:
+    """Each shipped angle set or circumplex whose name is ``name`` after case-folding."""
+    return [
+        f"the {kind.what} {versioned_label(shipped, version)!r}"
+        for kind in (_ANGLE_SET, _CIRCUMPLEX)
+        for shipped, version in _data.shipped(kind.shipped)
+        if shipped.casefold() == name.casefold()
+    ]
+
+
 def _check_dataset_name(name: str) -> None:
     """Refuse a dataset name that breaks the name rule, or leaves its status run none."""
     # Checked first, so that a long name is refused as a dataset name, not as a run name
@@ -561,17 +771,112 @@ def _check_export_name(source: Path) -> None:
         raise FileFormatError(msg, hint=_FILE_NAME_HINT)
 
 
-def _project_context(root: Path) -> ProjectContext:
+def _project_context(root: Path, manifest: Manifest) -> ProjectContext:
     """Return what a survey read in the project carries: its settings file and instruments."""
     return ProjectContext(
-        settings=read_settings_file(root / SETTINGS_FILE), instruments=_project_instruments(root)
+        settings=read_settings_file(root / SETTINGS_FILE),
+        instruments=_RegisteredInstruments(root, manifest),
     )
 
 
-def _project_instruments(root: Path) -> Instruments:  # noqa: ARG001  # read once files register
-    """Return the circumplexes and angle sets registered in the project."""
-    # A project cannot register a circumplex or an angle set yet, so none is held here.
-    return Instruments()
+class _RegisteredInstruments(Instruments):
+    """The circumplexes and angle sets a project registers, each read when it is looked up.
+
+    Only the project folder and each registered file's hash are held, so the value pickles
+    and deep-copies as its base does, and a survey carrying it can go to another process.
+    A lookup that resolves to a registered file reads it and checks its bytes against the
+    registered hash every time.
+    """
+
+    __slots__ = ("_angle_set_hashes", "_circumplex_hashes", "_root")
+
+    def __init__(self, root: Path, manifest: Manifest) -> None:
+        super().__init__()
+        self._root = root
+        self._angle_set_hashes = {(f.name, f.version): f.hash for f in manifest.angle_sets}
+        self._circumplex_hashes = {(f.name, f.version): f.hash for f in manifest.circumplexes}
+
+    def get_circumplex(self, name: str, version: str) -> tuple[Circumplex, str] | None:
+        """Return a registered circumplex, read from its checked file, and the file's hash.
+
+        Parameters
+        ----------
+        name, version : str
+            Identity of the circumplex.
+
+        Returns
+        -------
+        tuple of (Circumplex, str) or None
+            The circumplex and the ``h1`` hash of its file; ``None`` when the project
+            registers none under that name and version.
+
+        Raises
+        ------
+        ProjectEntryExistsError
+            If the installed soundscapy also ships a circumplex under that label.
+        DataIntegrityError
+            If the file's bytes no longer match the registered hash; the message names the
+            file and both hashes, and the hint the remedy.
+        """
+        digest = self._circumplex_hashes.get((name, version))
+        if digest is None:
+            return None
+        text, what = _registered_text(self._root, _CIRCUMPLEX, name, version, digest)
+        return from_toml(Circumplex, text, context=what), digest
+
+    def get_angle_set(self, name: str, version: str) -> tuple[AngleSet, str] | None:
+        """Return a registered angle set, read from its checked file, and the file's hash.
+
+        Parameters
+        ----------
+        name, version : str
+            Identity of the set.
+
+        Returns
+        -------
+        tuple of (AngleSet, str) or None
+            The set and the ``h1`` hash of its file; ``None`` when the project registers
+            none under that name and version.
+
+        Raises
+        ------
+        ProjectEntryExistsError
+            If the installed soundscapy also ships an angle set under that label.
+        DataIntegrityError
+            If the file's bytes no longer match the registered hash; the message names the
+            file and both hashes, and the hint the remedy.
+        """
+        digest = self._angle_set_hashes.get((name, version))
+        if digest is None:
+            return None
+        text, what = _registered_text(self._root, _ANGLE_SET, name, version, digest)
+        return from_toml(AngleSet, text, context=what), digest
+
+
+def _registered_text(
+    root: Path, kind: _Kind, name: str, version: str, digest: str
+) -> tuple[str, str]:
+    """Return a registered file's text, once checked, and what it is for a message.
+
+    A label that soundscapy now ships too is refused, since the registered file would
+    silently stand in for the published one.
+    """
+    if (name, version) in _data.shipped(kind.shipped):
+        label = versioned_label(name, version)
+        msg = f"the project {os.fspath(root)!r} registers the {kind.what} {label!r}, which "
+        msg += "this soundscapy also ships; a registered label may not be a shipped one"
+        hint = f"change the name the project's file declares, register it with {kind.register}"
+        hint += ", and use that name"
+        raise ProjectEntryExistsError(msg, hint=hint)
+    path = root / kind.file(name, version)
+    what = f"registered {kind.what} file {os.fspath(path)!r}"
+    try:
+        data = read_checked(path, digest, what=f"registered {kind.what} file")
+    except DataIntegrityError as err:
+        hint = "restore the file's registered bytes, or give the edited file a new version "
+        hint += f"and register it with {kind.register}"
+        raise DataIntegrityError(str(err), hint=hint) from err
+    return data.decode("utf-8"), what
 
 
 def _unchanged(source: Path, data: bytes, checked: str, *, what: str) -> str:
