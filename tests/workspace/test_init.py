@@ -67,13 +67,28 @@ def test_init_project_succeeds_on_an_empty_folder(tmp_path):
     assert read_project(folder)[1] == _EMPTY
 
 
+@pytest.mark.parametrize("name", [".DS_Store", "Thumbs.db", "desktop.ini"])
+def test_init_project_succeeds_on_a_folder_holding_only_an_os_metadata_file(tmp_path, name):
+    # macOS Finder and Windows Explorer write these into a folder a user opens.
+    folder = tmp_path / "study"
+    folder.mkdir()
+    (folder / name).write_bytes(b"written by the file browser")
+    init_project(folder)
+    assert read_project(folder)[1] == _EMPTY
+    assert (folder / name).read_bytes() == b"written by the file browser"
+
+
 def test_init_project_refuses_a_folder_that_is_not_empty(tmp_path):
     folder = tmp_path / "study"
     folder.mkdir()
+    (folder / ".DS_Store").write_bytes(b"")
     (folder / "notes.txt").write_text("mine", encoding="utf-8")
-    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(folder)))):
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(folder)))) as err:
         init_project(folder)
-    assert [path.name for path in folder.iterdir()] == ["notes.txt"]
+    # The message names what the folder holds, not the file Finder hides.
+    assert "'notes.txt'" in str(err.value)
+    assert ".DS_Store" not in str(err.value)
+    assert sorted(path.name for path in folder.iterdir()) == [".DS_Store", "notes.txt"]
 
 
 def _contents(folder):

@@ -15,6 +15,7 @@ from soundscapy.workspace._layout import (
     FOLDERS,
     FROZEN_FOLDERS,
     GITATTRIBUTES,
+    OS_METADATA_FILES,
     PROJECT_FILE,
     SETTINGS_FILE,
 )
@@ -45,8 +46,9 @@ def init_project(path: str | os.PathLike[str]) -> Path:
     Parameters
     ----------
     path : str or os.PathLike
-        The folder to create. It may already exist if it is empty; missing folders above it
-        are created.
+        The folder to create. It may already exist if it is empty, or holds only the files
+        macOS Finder and Windows Explorer write (``.DS_Store``, ``Thumbs.db``,
+        ``desktop.ini``), which are left as they are; missing folders above it are created.
 
     Returns
     -------
@@ -56,17 +58,21 @@ def init_project(path: str | os.PathLike[str]) -> Path:
     Raises
     ------
     ProjectFormatError
-        If ``path`` is a folder that is not empty, an existing project included; nothing in
-        it is changed.
+        If ``path`` is a folder that holds anything else, an existing project included; the
+        message names what it holds, and nothing in it is changed.
 
     References
     ----------
     Spec 6.18: the layout of a project directory.
     """
     root = Path(path)
-    if root.is_dir() and any(root.iterdir()):
-        msg = f"{os.fspath(root)!r} is not empty: a project is created in a new or empty folder"
-        raise ProjectFormatError(msg, hint="choose a new folder, or empty this one")
+    if root.is_dir():
+        found = sorted({entry.name for entry in root.iterdir()} - OS_METADATA_FILES)
+        if found:
+            more = f" and {len(found) - 1} more" if len(found) > 1 else ""
+            msg = f"{os.fspath(root)!r} is not empty: it holds {found[0]!r}{more}; a project "
+            msg += "is created in a new or empty folder"
+            raise ProjectFormatError(msg, hint="choose a new folder, or empty this one")
     root.mkdir(parents=True, exist_ok=True)
     for folder in FOLDERS:
         (root / folder).mkdir()

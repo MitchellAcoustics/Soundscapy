@@ -32,6 +32,7 @@ __all__ = [
     "FROZEN_FOLDERS",
     "GITATTRIBUTES",
     "MANIFEST_FILE",
+    "OS_METADATA_FILES",
     "PROJECT_FILE",
     "RUNS",
     "SETTINGS_FILE",
@@ -75,6 +76,12 @@ FOLDERS: Final = (ANGLE_SETS, CIRCUMPLEXES, DATASETS, FIGURES, RUNS)
 """The folders a new project starts with, empty."""
 FROZEN_FOLDERS: Final = (DATASETS, ANGLE_SETS, CIRCUMPLEXES)
 """The folders holding files copied byte for byte and checked against their hashes."""
+
+OS_METADATA_FILES: Final = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
+"""The files macOS Finder and Windows Explorer write into a folder a user opens.
+
+A folder holding only these is empty enough to become a project; they are left in it.
+"""
 
 _NAME: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Windows reserves these names for devices, alone or followed by an extension.

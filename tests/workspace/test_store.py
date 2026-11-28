@@ -176,10 +176,97 @@ def test_an_overwrite_whose_move_is_refused_keeps_the_old_files(project, monkeyp
     assert not (project / ".staging").exists()
 
 
+class _Killed(BaseException):
+    """The process dying: no handler can stop it, and it moves nothing more."""
+
+
+def test_a_commit_killed_part_way_is_put_back_by_the_next_change(project, monkeypatch):
+    before = _snapshot(project)
+    manifest = _manifest(project)
+    replace = os.replace
+    record = os.fspath(project / _DATASET_FILE)
+    killed = []
+
+    def killed_at_the_new_record(source, destination):
+        # The process dies as the new record goes in, after the old one was moved out of
+        # its place; a dead process moves nothing more, so every later move fails too.
+        if killed or os.fspath(destination) == record:
+            killed.append(destination)
+            raise _Killed
+        replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", killed_at_the_new_record)
+        with pytest.raises(_Killed):
+            _commit_changes(project)
+    assert _manifest(project) == manifest  # the commit never landed
+    with transaction(project):
+        pass
+    # Byte for byte: the old run, record and context table the manifest lists are back,
+    # and the new folders and files are gone.
+    assert _snapshot(project) == before
+    assert not (project / ".staging").exists()
+    _commit_changes(project)
+    _assert_changes_committed(project, manifest)
+
+
+def test_a_commit_interrupted_after_its_manifest_is_replaced_keeps_the_change(project, monkeypatch):
+    manifest = _manifest(project)
+    replace = os.replace
+    manifest_path = os.fspath(project / "manifest.json")
+
+    def interrupted_after_the_manifest(source, destination):
+        replace(source, destination)
+        if os.fspath(destination) == manifest_path:
+            raise _Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupted_after_the_manifest)
+        with pytest.raises(_Killed):
+            _commit_changes(project)
+    # The manifest lists the change, so its files stay and the old copies go.
+    _assert_changes_committed(project, manifest)
+    with transaction(project):
+        pass
+    _assert_changes_committed(project, manifest)
+
+
+def test_an_undo_step_that_fails_keeps_the_old_copy_for_the_next_change(project, monkeypatch):
+    before = _snapshot(project)
+    manifest = _manifest(project)
+    replace = os.replace
+    manifest_path = os.fspath(project / "manifest.json")
+    context = os.fspath(project / _OLD_CONTEXT)
+
+    def disk_full_and_context_locked(source, destination):
+        if os.fspath(destination) == manifest_path:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        if os.fspath(destination) == context:  # only putting the old table back moves onto it
+            raise PermissionError(errno.EACCES, "Permission denied", context)
+        replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", disk_full_and_context_locked)
+        with pytest.raises(OutputFileLockedError) as err:
+            _commit_changes(project)
+    [leftover] = (project / ".staging").iterdir()
+    assert repr(str(leftover)) in str(err.value)  # it names where the old copy is kept
+    assert isinstance(err.value.__cause__, OSError)
+    assert err.value.__cause__.errno == errno.ENOSPC  # chained to the error that started it
+    # Every other step was undone; only the old context table is still out of its place.
+    assert _snapshot(project) == {k: v for k, v in before.items() if k != str(_OLD_CONTEXT)}
+    with transaction(project):
+        pass
+    assert _snapshot(project) == before
+    assert not (project / ".staging").exists()
+    _commit_changes(project)
+    _assert_changes_committed(project, manifest)
+
+
 def test_a_staging_folder_left_by_an_interrupted_run_is_ignored_then_cleaned(project):
     manifest = _manifest(project)
-    # What a process killed mid-commit can leave: its staging folder, and a folder moved in
-    # whose manifest entry was never written.
+    # What a process killed before its commit started can leave: its staging folder, with
+    # nothing moved out of the project, beside a folder the manifest does not list.
     leftover = project / ".staging" / "0123456789abcdef"
     (leftover / "new" / "runs" / "r2").mkdir(parents=True)
     (leftover / "new" / "runs" / "r2" / "table.csv").write_text("half", encoding="utf-8")

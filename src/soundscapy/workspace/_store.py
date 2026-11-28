@@ -1,28 +1,32 @@
 """Reading a project, and changing it in one staged transaction that the manifest commits.
 
 Every change to a project is first written into a fresh folder under ``.staging/``.
-Committing moves whatever each staged file or folder replaces (or each removed file) into
-that staging folder, moves the staged ones into place, and then replaces ``manifest.json``.
-That last ``os.replace`` is the commit: a failure before it moves everything back, so the
-project is left as it was. The staging folder, with the replaced files in it, is deleted
-either way.
+Committing first writes a journal there: what it moves into the project, what it moves out
+of the way, the folders it creates, and the hash of the manifest it replaces. It then moves
+whatever each staged file or folder replaces (or each removed file) into that staging
+folder, moves the staged ones into place, and replaces ``manifest.json``. That last
+``os.replace`` is the commit: a failure before it moves everything back, so the project is
+left as it was. The staging folder, with the replaced files in it, is deleted only once
+nothing is left to put back.
 
-Readers trust only what the manifest lists. A process killed mid-commit can leave its
-staging folder, or a file or folder the manifest does not list; readers ignore both, the
-next transaction deletes the staging folder, and the next change of that name replaces the
-unlisted one. One process writes to a project at a time.
+Readers trust only what the manifest lists. A process killed mid-commit leaves its staging
+folder, and the next transaction settles it before anything else: if the manifest still
+has the hash the journal recorded, the commit never landed, so what was moved in goes back
+out and the old copies go back in; otherwise the commit landed and the old copies are
+deleted. A staging folder without a journal moved nothing, and is deleted. A file or
+folder the manifest does not list is ignored by readers and replaced by the next change of
+that name. One process writes to a project at a time.
 """
 
 from __future__ import annotations
 
 import contextlib
-import functools
 import json
 import os
 import secrets
 import shutil
-from pathlib import Path
-from typing import TYPE_CHECKING
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Final
 
 from soundscapy._model import dump_json, parse_toml, validate
 from soundscapy.errors import DataIntegrityError, OutputFileLockedError, ProjectFormatError
@@ -32,8 +36,7 @@ from soundscapy.workspace._layout import MANIFEST_FILE, PROJECT_FILE, STAGING
 from soundscapy.workspace._records import PROJECT_FORMAT, Manifest, ProjectFile
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
-    from pathlib import PurePosixPath
+    from collections.abc import Generator
 
 __all__ = [
     "Transaction",
@@ -43,6 +46,10 @@ __all__ = [
     "write_manifest",
     "write_text",
 ]
+
+# Written into a staging folder before a commit moves anything, and deleted once nothing in
+# the folder needs putting back.
+_JOURNAL: Final = "journal.json"
 
 
 def read_project(project: str | os.PathLike[str]) -> tuple[ProjectFile, Manifest]:
@@ -193,6 +200,7 @@ class Transaction:
 
     def __init__(self, root: Path, folder: Path) -> None:
         self._root = root
+        self._folder = folder
         self._new = folder / "new"
         self._old = folder / "old"
         # Dicts, as ordered sets: each path is moved once, in the order it was staged.
@@ -250,10 +258,11 @@ class Transaction:
     def commit(self, manifest: Manifest) -> None:
         """Move the staged changes into place, then replace the manifest: the commit.
 
-        Each file or folder being replaced or removed is first moved into the staging
-        folder; then each staged one is moved to its place; then ``manifest.json`` is
-        replaced. If any step fails, the steps already done are undone in reverse, so the
-        project's files and manifest are as they were, and the error is raised.
+        A journal of the moves to come is written into the staging folder first. Each file
+        or folder being replaced or removed is then moved into the staging folder; then
+        each staged one is moved to its place; then ``manifest.json`` is replaced. If any
+        step fails, every step already done is undone, so the project's files and manifest
+        are as they were, and the error is raised.
 
         Parameters
         ----------
@@ -265,37 +274,47 @@ class Transaction:
         OutputFileLockedError
             If a file or folder cannot be moved, or the manifest replaced, because of its
             permissions, as when a file in it is open in Excel on Windows; the message names
-            the path in the project. Nothing has changed.
+            the path in the project. Nothing has changed. Also if a step fails and putting
+            something back fails too: the message names the staging folder that keeps the
+            old copies, which the next transaction puts back, and the error is chained to
+            the one that stopped the commit.
         """
-        undo: list[Callable[[], object]] = []
+        root = self._root
+        replaced = dict.fromkeys((*self._staged, *self._removed))
+        moved_aside = [relpath for relpath in replaced if (root / relpath).exists()]
+        created = dict.fromkeys(
+            folder for relpath in self._staged for folder in _missing_folders(root, relpath)
+        )
+        journal = {
+            "manifest_hash": _manifest_hash(root),
+            "moved_in": [str(relpath) for relpath in self._staged],
+            "moved_aside": [str(relpath) for relpath in moved_aside],
+            "created": [str(folder) for folder in created],
+        }
+        write_text(self._folder / _JOURNAL, json.dumps(journal, indent=2) + "\n")
         try:
-            for relpath in (*self._staged, *self._removed):
-                target = self._root / relpath
-                if target.exists():
-                    aside = self._old / relpath
-                    aside.parent.mkdir(parents=True, exist_ok=True)
-                    _move(target, aside, named=target)
-                    undo.append(functools.partial(_move, aside, target, named=target))
+            for relpath in moved_aside:
+                aside = self._old / relpath
+                aside.parent.mkdir(parents=True, exist_ok=True)
+                _move(root / relpath, aside, named=root / relpath)
+            for folder in created:
+                (root / folder).mkdir()
             for relpath in self._staged:
-                target = self._root / relpath
-                for folder in _missing_folders(target.parent):
-                    folder.mkdir()
-                    undo.append(folder.rmdir)
-                staged = self._new / relpath
-                _move(staged, target, named=target)
-                undo.append(functools.partial(_move, target, staged, named=target))
-            write_manifest(self._root, manifest)
-        except BaseException:
-            for step in reversed(undo):
-                step()
+                _move(self._new / relpath, root / relpath, named=root / relpath)
+            write_manifest(root, manifest)
+        except BaseException as err:
+            _settle(root, self._folder, cause=err)
             raise
+        # Committed: without its journal, the folder holds only old copies that may go.
+        (self._folder / _JOURNAL).unlink()
 
 
 @contextlib.contextmanager
 def transaction(root: Path) -> Generator[Transaction, None, None]:
     """Open a staged change to a project; its staging folder is deleted when the block ends.
 
-    Any staging folder an interrupted change left behind is deleted first. Validate
+    Any staging folder an interrupted change left behind is settled first: if its commit
+    never landed, everything it moved is put back; then the folder is deleted. Validate
     everything in memory before opening the block, then stage the change and call
     ``Transaction.commit``.
 
@@ -308,28 +327,91 @@ def transaction(root: Path) -> Generator[Transaction, None, None]:
     ------
     Transaction
         The change, for the block to stage and commit.
+
+    Raises
+    ------
+    OutputFileLockedError
+        If an interrupted change cannot be put back, because a file it moved is open in
+        another program or a folder is not writable; the message names the staging folder
+        that keeps the old copies, and no new change is opened.
     """
     staging = root / STAGING
-    # Nothing lists a staging folder's files, so a leftover one holds nothing of the
-    # project's; a part that cannot be deleted now is deleted by a later change.
-    shutil.rmtree(staging, ignore_errors=True)
+    if staging.is_dir():
+        for leftover in list(staging.iterdir()):
+            if (leftover / _JOURNAL).is_file():
+                _settle(root, leftover)
+            # A part that cannot be deleted now has no journal, so a later change deletes it.
+            shutil.rmtree(leftover, ignore_errors=True)
     folder = staging / secrets.token_hex(8)
     folder.mkdir(parents=True)
     try:
         yield Transaction(root, folder)
     finally:
-        shutil.rmtree(folder, ignore_errors=True)
-        with contextlib.suppress(OSError):  # not empty: a leftover a later change deletes
-            staging.rmdir()
+        # A journal still there means old copies wait in the folder for the next change.
+        if not (folder / _JOURNAL).exists():
+            shutil.rmtree(folder, ignore_errors=True)
+            with contextlib.suppress(OSError):  # not empty: a leftover a later change deletes
+                staging.rmdir()
 
 
-def _missing_folders(folder: Path) -> list[Path]:
-    """Return ``folder`` and its missing ancestors, outermost first."""
-    missing: list[Path] = []
-    while not folder.exists():
-        missing.append(folder)
-        folder = folder.parent
-    return missing[::-1]
+def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> None:
+    """Undo the commit that ``folder``'s journal describes unless it landed; drop the journal.
+
+    The commit never landed if the manifest still has the hash the journal recorded. Then
+    each staged file or folder that reached the project goes back into the staging folder,
+    each folder the commit created is removed, and each old copy goes back to its place,
+    every step tried even when one fails. A commit that landed needs nothing moved.
+
+    Raises
+    ------
+    OutputFileLockedError
+        If a step fails. The journal stays, so the next transaction tries again; the message
+        names ``folder``, which keeps the old copies, and the error is chained to ``cause``,
+        or else to the first failure.
+    """
+    journal_path = folder / _JOURNAL
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    if _manifest_hash(root) == journal["manifest_hash"]:
+        new, old = folder / "new", folder / "old"
+        moved_aside = [PurePosixPath(relpath) for relpath in journal["moved_aside"]]
+        failures: list[OSError] = []
+
+        def put(source: Path, destination: Path, relpath: PurePosixPath) -> None:
+            try:
+                _move(source, destination, named=root / relpath)
+            except OSError as err:  # every step is tried; the failures are raised together
+                failures.append(err)
+
+        for relpath in map(PurePosixPath, reversed(journal["moved_in"])):
+            # It reached its place if it is there once its old copy, if any, was moved aside.
+            reached = relpath not in moved_aside or (old / relpath).exists()
+            if reached and (root / relpath).exists():
+                put(root / relpath, new / relpath, relpath)
+        for relpath in reversed(journal["created"]):
+            with contextlib.suppress(OSError):  # never made, or not empty: readers ignore it
+                (root / relpath).rmdir()
+        for relpath in reversed(moved_aside):
+            if (old / relpath).exists():
+                put(old / relpath, root / relpath, relpath)
+        if failures:
+            details = "; ".join(str(err) for err in failures)
+            msg = f"a change to {os.fspath(root)!r} that did not finish could not be undone: "
+            msg += f"{details}; its old copies are kept in {os.fspath(folder)!r}"
+            hint = "close the project's files open in another program, for example in Excel, "
+            hint += "or make its folders writable; the next change puts the old copies back"
+            first = failures[0] if cause is None else cause
+            raise OutputFileLockedError(msg, hint=hint) from first
+    journal_path.unlink()
+
+
+def _manifest_hash(root: Path) -> str:
+    """Return the ``h1`` hash of the project's ``manifest.json`` as it now is."""
+    return hash_bytes((root / MANIFEST_FILE).read_bytes())
+
+
+def _missing_folders(root: Path, relpath: PurePosixPath) -> list[PurePosixPath]:
+    """Return the folders above ``relpath`` that ``root`` does not have yet, outermost first."""
+    return [parent for parent in reversed(relpath.parents) if not (root / parent).exists()]
 
 
 def _move(source: Path, destination: Path, *, named: Path) -> None:
