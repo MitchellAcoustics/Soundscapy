@@ -461,7 +461,6 @@ def project(
     """
     return _project(
         survey,
-        dataset=survey.source.name,
         formulation=formulation,
         angles=angles,
         on_uncovered=on_uncovered,
@@ -476,7 +475,7 @@ def project(
 def _project(
     survey: Survey,
     *,
-    dataset: str,
+    dataset: str | None = None,
     formulation: Formulation | _Unset = _UNSET,
     angles: AngleSetRef | AngleSelection | str | _Unset = _UNSET,
     on_uncovered: Policy | _Unset = _UNSET,
@@ -492,9 +491,11 @@ def _project(
     records and the ``settings.toml`` pair of the survey's project context, the layer
     ``resolve_settings`` ranks just above the profile's section; a named set resolves among
     ``angle_sets``, then the context's instruments, then the shipped sets. ``dataset`` is
-    the origin segment's dataset name.
+    the origin segment's dataset name, the survey's source name when left out.
     """
     context = survey.project_context
+    if dataset is None:
+        dataset = survey.source.name
     # A survey built from a record without a profile (an earlier version's) inherits none.
     inherited: Any = survey.provenance.get("profile")
     resolution = resolve_settings(

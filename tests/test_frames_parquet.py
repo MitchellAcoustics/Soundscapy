@@ -19,6 +19,7 @@ from soundscapy._frames import (
     DatetimeColumn,
     PlainColumn,
     frame_hash,
+    numpy_column,
     read_parquet,
     write_parquet,
 )
@@ -162,6 +163,42 @@ def test_numpy_integers_and_booleans_read_back_as_nullable_kinds(tmp_path):
     )
     assert_frame_equal(back, expected, check_dtype=True)
     assert frame_hash(back) == frame_hash(frame)
+
+
+@pytest.mark.parametrize(
+    ("stored", "values", "kind", "expected"),
+    [
+        ("int32", [1, None, 3], "Int64", [1, None, 3]),
+        ("float64", [1.0, None, 3.0], "Int64", [1, None, 3]),
+        ("null", [None, None], "Int64", [None, None]),
+        ("null", [None, None], "boolean", [None, None]),
+        ("int8", [0, 1, None], "boolean", [False, True, None]),
+    ],
+)
+def test_a_column_another_tool_stored_in_another_type_reads_back_as_its_kind(
+    tmp_path, stored, values, kind, expected
+):
+    # A run table rewritten by another tool (R's arrow writes int32; pandas without its
+    # metadata writes a nullable integer as double) still reads back in its saved kind.
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "table.parquet"
+    pq.write_table(pa.table({"a": pa.array(values, type=getattr(pa, stored)())}), path)
+    back = read_parquet(path, (PlainColumn(name="a", kind=kind),))
+    assert_frame_equal(back, pd.DataFrame({"a": pd.array(expected, dtype=kind)}))
+
+
+@pytest.mark.parametrize(
+    "values",
+    [pd.Series([1, None, 2], dtype=object), pd.Series(["1", None, "2"], dtype="string")],
+    ids=["object values", "string dtype"],
+)
+def test_a_text_column_reads_back_as_numpy_text_whatever_its_values(values):
+    # pandas 2.2 restores a text column as object values, as stored: a label column another
+    # tool rewrote as integers still reads back as text.
+    out = numpy_column(pd.DataFrame({"a": values}), PlainColumn(name="a", kind="text"))
+    assert out.dtype == object
+    assert out.tolist() == ["1", None, "2"]
 
 
 def test_pyarrow_backed_text_reads_back_as_text(tmp_path):

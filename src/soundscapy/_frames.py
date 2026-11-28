@@ -907,9 +907,13 @@ def _restored(column: pa.ChunkedArray, kind: ColumnKind) -> ArrayLike:
         # Python values, so a null stays a null on 2.2 too, where astype(str) gives "None".
         return pd.Series(column.to_pylist(), dtype=pd.Series([""]).dtype)
     # Through pandas' nullable dtypes, never numpy: an integer above 2**53 is not exact in
-    # float64.
-    nullable = {pa.int64(): pd.Int64Dtype(), pa.bool_(): pd.BooleanDtype()}
-    return column.to_pandas(types_mapper=nullable.get).array
+    # float64. A column stored in the kind's own arrow type converts at once; one stored in
+    # another (a file another tool rewrote: int32, whole floats, only nulls) value by value.
+    nullable = pd.Int64Dtype() if kind.kind == "Int64" else pd.BooleanDtype()
+    stored = pa.int64() if kind.kind == "Int64" else pa.bool_()
+    if column.type != stored:
+        return pd.array(column.to_pylist(), dtype=nullable)
+    return column.to_pandas(types_mapper={stored: nullable}.get).array
 
 
 def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) -> pd.DataFrame:
@@ -997,7 +1001,10 @@ def numpy_column(frame: pd.DataFrame, column: ColumnKind) -> NDArray[Any]:
         return series.to_numpy(dtype=np.bool_)
     if column.kind == "float64":
         return _float_values(series)
-    return _objects(series)  # text: restored as str and nulls only, so the values need no text
+    if isinstance(series.dtype, pd.StringDtype):
+        return _objects(series)  # str and nulls only, so each value is its own text
+    # pandas 2.2 restores text as object values, kept as they were stored.
+    return np.array(_texts(series), dtype=object)
 
 
 def _hash_chunks(frame: pd.DataFrame) -> Iterator[bytes]:
