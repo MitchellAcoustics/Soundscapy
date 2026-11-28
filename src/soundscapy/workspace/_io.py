@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 
-from soundscapy._frames import float_column, require_frame, with_columns
+from soundscapy._frames import require_frame, with_columns
 from soundscapy._log import logger
 from soundscapy._model import (
     COL_ANGLE_SET,
@@ -20,7 +19,7 @@ from soundscapy._model import (
 )
 from soundscapy.distribution.coordinates import Coordinates, n
 from soundscapy.errors import AlignmentError, _plural, _shown
-from soundscapy.survey.read import check_unique, join_id_parts, stripped_text
+from soundscapy.survey._ids import _id_text, check_unique, join_id_parts
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -163,23 +162,6 @@ def _match_ids(
         hint = f"check the id columns hold the survey's values; {_REREAD_REMEDY}"
         raise AlignmentError(msg, hint=hint)
     return index, matched
-
-
-def _id_text(frame: pd.DataFrame, column: str) -> NDArray[np.object_]:
-    """Read a frame's id column as ``stripped_text()`` does, whole floats as integers.
-
-    pandas stores an integer column that holds a null as float64, so ``1`` comes back as
-    ``1.0``; the survey's CSV cell read ``"1"``.
-    """
-    values = float_column(frame, column)
-    if values is None:
-        return stripped_text(frame, column)
-    out = np.empty(len(values), dtype=object)
-    out[:] = [
-        "" if math.isnan(value) else str(int(value)) if value.is_integer() else str(value)
-        for value in values.tolist()
-    ]
-    return out
 
 
 def _describe_repeats(repeated: list[tuple[str, list[int]]]) -> str:

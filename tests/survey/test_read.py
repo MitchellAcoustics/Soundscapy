@@ -24,8 +24,9 @@ from soundscapy.errors import (
     SettingsError,
 )
 from soundscapy.provenance import envelope, hash_file
+from soundscapy.survey._ids import check_unique
 from soundscapy.survey.mapping import SurveyMapping
-from soundscapy.survey.read import ImportSettings, ReadOptions, check_unique, read_survey
+from soundscapy.survey.read import ImportSettings, ReadOptions, read_survey
 from soundscapy.survey.status import Reason
 from tests._helpers import COMPLETE, CSV_ORDER, ONES, raw_mapping, write_csv
 
