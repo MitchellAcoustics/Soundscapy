@@ -4,9 +4,9 @@ pandas is the only frame library soundscapy accepts or returns (plan §4.10). A 
 enters through ``require_frame()``, which refuses anything else; columns leave as read-only
 numpy arrays through ``columns_float()`` and ``column_text()``, and frames are built by
 ``with_columns()`` and ``new_frame()``. The column rules here decide what counts as a number,
-a boolean or text, and so decide ``frame_hash``. ``write_parquet()`` and ``read_parquet()``
-save a frame with each column's kind and restore the kinds in the reader's own pandas; pyarrow
-is imported only inside them.
+a boolean or text, and so decide ``frame_hash``. ``column_kinds()`` names each column's saved
+kind, ``write_parquet()`` and ``read_parquet()`` save a frame with those kinds and restore them
+in the reader's own pandas; pyarrow is imported only inside the two.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ if TYPE_CHECKING:
     from numpy.typing import ArrayLike, DTypeLike, NDArray
 
 __all__ = [
+    "NUMPY_KINDS",
     "CategoryColumn",
     "ColumnKind",
     "DatetimeColumn",
@@ -55,6 +56,7 @@ __all__ = [
     "array_kind",
     "bool_mask",
     "check_new_columns",
+    "column_kinds",
     "column_text",
     "column_values",
     "columns_float",
@@ -699,6 +701,8 @@ ColumnKind = Annotated[PlainColumn | CategoryColumn | DatetimeColumn, Field(disc
 
 _DTYPE_KINDS: Final = frozenset({"float64", "Int64", "boolean"})
 """The kinds whose name is also the pandas dtype a column of that kind is written in."""
+NUMPY_KINDS: Final = frozenset({"boolean", "float64", "text"})
+"""The kinds of a bool, float64 or text numpy array, which ``numpy_column`` reads back as it was."""
 _DAMAGED_HINT: Final = "the file was changed or damaged after it was written; write it again"
 
 
@@ -770,7 +774,44 @@ def _column_kind(name: object, series: pd.Series) -> ColumnKind:
     raise TypeError(msg)
 
 
-def write_parquet(frame: pd.DataFrame, path: str | os.PathLike[str]) -> tuple[ColumnKind, ...]:
+def column_kinds(frame: pd.DataFrame) -> tuple[ColumnKind, ...]:
+    """Return the kind ``write_parquet`` saves each column of a frame as.
+
+    For example a numpy or nullable boolean column is ``"boolean"``, any float column
+    ``"float64"``, any integer column ``"Int64"`` and a column of ``str`` ``"text"``. Only a
+    column built from a numpy array whose kind is one of ``NUMPY_KINDS`` reads back as that
+    array (see ``numpy_column``).
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        The frame; it is not changed.
+
+    Returns
+    -------
+    tuple of PlainColumn, CategoryColumn or DatetimeColumn
+        One kind per column, in column order; ``write_parquet`` and ``read_parquet`` take
+        them.
+
+    Raises
+    ------
+    TypeError
+        If ``frame`` is not a pandas ``DataFrame``, a column name is not text, or a column
+        is of a dtype no kind describes: for example timedelta, period, an object column
+        holding anything but ``str``, categories that are not text, or a time zone whose
+        name pandas cannot look up again.
+    ColumnCollisionError
+        If two columns share a name.
+    """
+    frame = require_frame(frame)
+    return tuple(_column_kind(name, frame[name]) for name in frame.columns)
+
+
+def write_parquet(
+    frame: pd.DataFrame,
+    path: str | os.PathLike[str],
+    kinds: Sequence[ColumnKind] | None = None,
+) -> tuple[ColumnKind, ...]:
     """Write a frame to a parquet file and return each column's kind.
 
     Every column's kind is decided before anything is written. Numeric and boolean columns
@@ -784,6 +825,9 @@ def write_parquet(frame: pd.DataFrame, path: str | os.PathLike[str]) -> tuple[Co
         The frame to write; it is not changed.
     path : str or os.PathLike
         The file to write; an existing file is replaced.
+    kinds : sequence of PlainColumn, CategoryColumn or DatetimeColumn, optional
+        The kinds ``column_kinds(frame)`` returned, when the caller already holds them;
+        left out, they are decided here.
 
     Returns
     -------
@@ -792,16 +836,10 @@ def write_parquet(frame: pd.DataFrame, path: str | os.PathLike[str]) -> tuple[Co
 
     Raises
     ------
-    TypeError
-        If ``frame`` is not a pandas ``DataFrame``, a column name is not text, or a column
-        is of a dtype no kind describes: for example timedelta, period, an object column
-        holding anything but ``str``, categories that are not text, or a time zone whose
-        name pandas cannot look up again.
-    ColumnCollisionError
-        If two columns share a name.
+    TypeError, ColumnCollisionError
+        As ``column_kinds`` raises them, when ``kinds`` is left out.
     """
-    frame = require_frame(frame)
-    columns = tuple(_column_kind(name, frame[name]) for name in frame.columns)
+    columns = column_kinds(frame) if kinds is None else tuple(kinds)
     import pyarrow as pa
     import pyarrow.parquet as pq
 
@@ -950,15 +988,16 @@ def numpy_column(frame: pd.DataFrame, column: ColumnKind) -> NDArray[Any]:
         If the column is not in the frame.
     """
     series = _column(frame, column.name)
+    if column.kind not in NUMPY_KINDS:
+        msg = f"column {column.name!r} was saved as {column.kind!r} values, which do not read "
+        msg += "back as the numpy array they were saved from; only bool, float64 and text "
+        msg += "arrays do"
+        raise TypeError(msg)
     if column.kind == "boolean":
         return series.to_numpy(dtype=np.bool_)
     if column.kind == "float64":
         return _float_values(series)
-    if column.kind == "text":  # restored as str and nulls only, so the values need no text
-        return _objects(series)
-    msg = f"column {column.name!r} was saved as {column.kind!r} values, which do not read back "
-    msg += "as the numpy array they were saved from; only bool, float64 and text arrays do"
-    raise TypeError(msg)
+    return _objects(series)  # text: restored as str and nulls only, so the values need no text
 
 
 def _hash_chunks(frame: pd.DataFrame) -> Iterator[bytes]:

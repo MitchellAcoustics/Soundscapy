@@ -21,6 +21,7 @@ import numpy as np
 
 from soundscapy._frames import (
     check_new_columns,
+    column_kinds,
     column_text,
     column_values,
     gather_rows,
@@ -64,7 +65,7 @@ if TYPE_CHECKING:
     from soundscapy.survey.read import Survey
     from soundscapy.workspace._records import Result, RunSidecar
 
-__all__ = ["attach", "export", "locked_as", "write_csv", "write_table"]
+__all__ = ["attach", "export", "locked_as", "write_csv", "write_sidecar"]
 
 _LABELS: Final = (COL_INCLUDED, COL_REASONS, COL_FLAGS, COL_LANGUAGE, COL_ANGLE_SET)
 # The columns of a per-response table that attach leaves out: the response id it aligns by,
@@ -307,7 +308,7 @@ def export(
     TypeError
         If ``result`` is not a ``Table``, ``Coordinates`` or ``Survey``. For parquet and
         Excel, also if the provenance holds a value that is not JSON. For parquet, also if
-        a column holds values no saved column kind describes (see ``write_parquet``); for
+        a column holds values no saved column kind describes (see ``column_kinds``); for
         Excel, if a cell holds a date and time with a time zone, which Excel cannot store
         (openpyxl raises it; remove the zone first, for example with
         ``Series.dt.tz_convert(None)``).
@@ -352,7 +353,9 @@ def export(
     else:
         name = result.name if isinstance(result, Table) else target.stem
         with replacing_pair(target, sidecar) as (table_temp, sidecar_temp):
-            write_table(result, frame, table_temp, sidecar_temp, name=name)
+            kinds = column_kinds(frame)
+            write_parquet(frame, table_temp, kinds)
+            write_sidecar(run_sidecar(result, frame, kinds, name=name), sidecar_temp)
 
 
 def write_csv(frame: pd.DataFrame, path: Path) -> None:
@@ -376,41 +379,22 @@ def write_csv(frame: pd.DataFrame, path: Path) -> None:
         frame.to_csv(out, index=False, lineterminator="\n")
 
 
-def write_table(
-    result: Result, frame: pd.DataFrame, table: Path, sidecar: Path, *, name: str
-) -> RunSidecar:
-    """Write a result's table as parquet and its sidecar as JSON, as ``export`` writes them.
+def write_sidecar(record: RunSidecar, path: Path) -> None:
+    """Write a saved table's sidecar as the JSON file ``export`` writes beside the table.
 
     Parameters
     ----------
-    result : Table, Coordinates or Survey
-        The result.
-    frame : pandas.DataFrame
-        Its table, ``result_frame(result)``.
-    table : pathlib.Path
-        The parquet file to write.
-    sidecar : pathlib.Path
-        The sidecar file to write, as UTF-8 with LF line ends.
-    name : str
-        The name the sidecar records.
-
-    Returns
-    -------
-    RunSidecar
-        The sidecar written.
+    record : RunSidecar
+        The sidecar.
+    path : pathlib.Path
+        The file to write, as UTF-8 with LF line ends.
 
     Raises
     ------
-    TypeError
-        If a column holds values no saved column kind describes (see ``write_parquet``), or
-        the provenance holds a value that is not JSON.
     ValueError
-        If the provenance records no operation as text, or holds a non-finite float.
+        If the sidecar holds a non-finite float, which JSON cannot hold.
     """
-    columns = write_parquet(frame, table)
-    record = run_sidecar(result, frame, columns, name=name)
-    sidecar.write_text(json_text(record), encoding="utf-8", newline="\n")
-    return record
+    path.write_text(json_text(record), encoding="utf-8", newline="\n")
 
 
 def _refuse_existing(target: Path, sidecar: Path | None) -> None:

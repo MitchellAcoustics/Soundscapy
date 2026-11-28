@@ -16,20 +16,14 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, get_args
 
-from soundscapy._frames import array_kind, columns_float, frame_hash, numpy_column, read_parquet
+from soundscapy._frames import columns_float, frame_hash, numpy_column, read_parquet
 from soundscapy._model import _UNSET, FrozenModel, _Unset, validate
 from soundscapy.distribution.coordinates import Coordinates
 from soundscapy.errors import DataReferenceError, ProjectFormatError, RunExistsError
-from soundscapy.projection.project import (
-    ProjectionSettings,
-    _project,
-    _resolve_projection_settings,
-)
+from soundscapy.projection.project import ProjectionSettings, _project
 from soundscapy.provenance import check_digest
-from soundscapy.survey.context import ContextJoinSettings
-from soundscapy.survey.read import ImportSettings
 from soundscapy.tables import Table
-from soundscapy.workspace._io import export, write_csv, write_table
+from soundscapy.workspace._io import export
 from soundscapy.workspace._layout import (
     MAX_NAME_LENGTH,
     already_holds,
@@ -39,13 +33,9 @@ from soundscapy.workspace._layout import (
     run_dir,
     run_file,
 )
-from soundscapy.workspace._records import (
-    ResultKind,
-    RunEntry,
-    RunSidecar,
-    result_frame,
-    result_kind,
-)
+from soundscapy.workspace._project import _dataset, open_dataset
+from soundscapy.workspace._records import ResultKind, RunSidecar
+from soundscapy.workspace._saving import prepare_run, settings_model, stage_run
 from soundscapy.workspace._store import read_json, read_project, transaction
 
 if TYPE_CHECKING:
@@ -53,31 +43,12 @@ if TYPE_CHECKING:
 
     import pandas as pd
 
-    from soundscapy.profiles import ResolvedSettings
     from soundscapy.survey.read import Survey
     from soundscapy.workspace._records import Manifest
-    from soundscapy.workspace._store import Transaction
 
-__all__ = [
-    "export_run",
-    "prepare_run",
-    "read_coordinates",
-    "read_run",
-    "run",
-    "save_run",
-    "stage_run",
-]
+__all__ = ["export_run", "read_coordinates", "read_run", "run", "save_run"]
 
-# The settings model of each operation whose result a run can hold, by the name its
-# provenance records: a sidecar's settings validate back into it.
-_OPERATION_SETTINGS: Final[dict[str, type[FrozenModel]]] = {
-    "read_survey": ImportSettings,
-    "project": ProjectionSettings,
-    "join_context": ContextJoinSettings,
-}
 _KINDS: Final[tuple[ResultKind, ...]] = get_args(ResultKind)
-# The column kinds a label can be saved as and read back as the array it was.
-_LABEL_KINDS: Final = frozenset({"boolean", "float64", "text"})
 _CHANGED_HINT: Final = (
     "the run's files were changed after it was saved; save the result again, or run the "
     "operation again"
@@ -86,18 +57,14 @@ _CHANGED_HINT: Final = (
 
 @dataclasses.dataclass(frozen=True)
 class _Operation:
-    """How ``run`` drives an operation, as the two private halves of its public function.
+    """How ``run`` drives an operation: the private body of its public function.
 
-    ``resolve`` takes the survey, the keywords ``settings_keywords`` names and the project's
-    ``settings.toml`` pair, and resolves the operation's settings; ``body`` takes the survey,
-    that resolution, the keywords ``keywords`` names, the project's instruments and the
-    dataset's name, and returns the result. The public function calls the same two, so a
-    run and a call of it on a survey ``open_dataset`` returned cannot differ. A keyword the
-    caller leaves out is passed unset.
+    ``body`` takes the survey, the dataset's name as ``dataset`` and the keywords
+    ``keywords`` names, any the caller leaves out unset, and returns the result; it applies
+    the project context the survey carries. The public function calls the same body, so a
+    run and a call of it on a survey ``open_dataset`` returned cannot differ.
     """
 
-    resolve: Callable[..., ResolvedSettings[Any]]
-    settings_keywords: tuple[str, ...]
     body: Callable[..., Coordinates]
     keywords: tuple[str, ...]
 
@@ -105,17 +72,17 @@ class _Operation:
 # The operations run drives, by name.
 _OPERATIONS: Final[Mapping[str, _Operation]] = {
     "project": _Operation(
-        resolve=_resolve_projection_settings,
-        settings_keywords=(
+        body=_project,
+        keywords=(
             "formulation",
             "angles",
             "on_uncovered",
             "on_low_confidence",
+            "angle_sets",
             "settings",
+            "carry",
             "profile",
         ),
-        body=_project,
-        keywords=("angle_sets", "carry"),
     ),
 }
 
@@ -182,10 +149,10 @@ def save_run(
     root = Path(project)
     manifest = read_project(root)
     stored = _run_name(manifest, name, overwrite=overwrite)
-    kind, frame = prepare_run(result)
+    frame, sidecar = prepare_run(result, stored)
     runs = dict(manifest.runs)
     with transaction(root) as txn:
-        runs[stored] = stage_run(txn, stored, result, kind, frame)
+        runs[stored] = stage_run(txn, stored, frame, sidecar)
         txn.commit(manifest.model_copy(update={"runs": runs}))
 
 
@@ -200,82 +167,6 @@ def _run_name(manifest: Manifest, name: str, *, overwrite: bool) -> str:
         msg = already_holds("run", existing, name)
         raise RunExistsError(msg, hint="pass overwrite=True to replace it")
     return name if existing is None else existing
-
-
-def prepare_run(result: Table | Coordinates | Survey) -> tuple[ResultKind, pd.DataFrame]:
-    """Check a result can be saved as a run, and return what its saved table holds and is.
-
-    Call it before opening the change that saves the run, so a result refused here is
-    refused before anything is staged.
-
-    Parameters
-    ----------
-    result : Table, Coordinates or Survey
-        The result to save.
-
-    Returns
-    -------
-    tuple of (str, pandas.DataFrame)
-        ``result_kind(result)`` and ``result_frame(result)``, for ``stage_run``.
-
-    Raises
-    ------
-    TypeError
-        If ``result`` is not a ``Table``, ``Coordinates`` or ``Survey``, or a
-        ``Coordinates`` label is not a bool, float64 or text array (the message names the
-        label).
-    """
-    kind = result_kind(result)
-    frame = result_frame(result)
-    if isinstance(result, Coordinates):
-        _check_labels(result)
-    return kind, frame
-
-
-def stage_run(
-    txn: Transaction,
-    run: str,
-    result: Table | Coordinates | Survey,
-    kind: ResultKind,
-    frame: pd.DataFrame,
-) -> RunEntry:
-    """Write a run's folder into a change to a project, as ``save_run`` saves it.
-
-    Parameters
-    ----------
-    txn : Transaction
-        The change; committing it puts the folder at ``runs/<run>/``, replacing any there.
-    run : str
-        The run's name, already checked against the name rule and the runs the project
-        holds.
-    result : Table, Coordinates or Survey
-        The result to save.
-    kind : {"coordinates", "table", "status"}
-        What its saved table holds, as ``prepare_run`` returned it.
-    frame : pandas.DataFrame
-        Its saved table, as ``prepare_run`` returned it.
-
-    Returns
-    -------
-    RunEntry
-        The run's manifest entry, for the manifest the change commits.
-
-    Raises
-    ------
-    TypeError, ValueError, DataReferenceError
-        As ``save_run`` raises them for a column, the provenance or the operation.
-    """
-    txn.stage_folder(run_dir(run))
-    sidecar = write_table(
-        result,
-        frame,
-        txn.staged(run_file(run, kind, ".parquet")),
-        txn.staged(run_file(run, kind, ".json")),
-        name=result.name if isinstance(result, Table) else run,
-    )
-    _settings_model(sidecar.operation)
-    write_csv(frame, txn.staged(run_file(run, kind, ".csv")))
-    return RunEntry(frame_hash=sidecar.frame_hash)
 
 
 def read_run(project: str | os.PathLike[str], name: str) -> Table:
@@ -518,15 +409,12 @@ def run(
         known = ", ".join(repr(known) for known in sorted(_OPERATIONS))
         msg = f"run has no operation {operation!r}; it runs {known}"
         raise DataReferenceError(msg)
-    taken = sorted({*driven.settings_keywords, *driven.keywords})
+    taken = sorted(driven.keywords)
     unknown = sorted(kwargs.keys() - set(taken))
     if unknown:
         msg = f"run's operation {operation!r} takes no keyword {', '.join(map(repr, unknown))}; "
         msg += f"it takes {', '.join(map(repr, taken))}"
         raise TypeError(msg)
-    # _project saves each dataset's status through this module, so it is imported on use.
-    from soundscapy.workspace._project import _dataset, open_dataset  # noqa: PLC0415
-
     root = Path(project)
     manifest = read_project(root)
     stored = _dataset(root, manifest, dataset)
@@ -539,44 +427,10 @@ def run(
         raise ProjectFormatError(msg, hint="pass name= to choose the run's name")
     saved_as = _run_name(manifest, wanted, overwrite=overwrite)
     survey = open_dataset(root, stored)
-    # Applied as the public function applies the context the opened survey carries.
-    context = survey.project_context
-    settings = {keyword: kwargs.pop(keyword, _UNSET) for keyword in driven.settings_keywords}
-    resolution = driven.resolve(
-        survey, **settings, project=None if context is None else context.settings
-    )
     # The body is called here, not through a helper, so its warnings point at the caller.
-    result = driven.body(
-        survey,
-        resolution,
-        **dict.fromkeys(driven.keywords, _UNSET) | kwargs,
-        instruments=None if context is None else context.instruments,
-        dataset=stored,
-    )
+    result = driven.body(survey, dataset=stored, **kwargs)
     save_run(root, saved_as, result, overwrite=overwrite)
     return result
-
-
-def _check_labels(coordinates: Coordinates) -> None:
-    """Refuse a label that would not read back as the numpy array it was saved from."""
-    for label, values in coordinates.labels.items():
-        kind = array_kind(label, values).kind
-        if kind not in _LABEL_KINDS:
-            msg = f"label {label!r} would be saved as {kind!r} values, which do not read back "
-            msg += "as the numpy array they were saved from; a saved label is a bool, float64 "
-            msg += "or text array"
-            raise TypeError(msg)
-
-
-def _settings_model(operation: str) -> type[FrozenModel]:
-    """Return the settings model of an operation whose result a run can hold."""
-    model = _OPERATION_SETTINGS.get(operation)
-    if model is None:
-        known = ", ".join(repr(known) for known in sorted(_OPERATION_SETTINGS))
-        msg = f"no settings model for the operation {operation!r}, so no run can hold its "
-        msg += f"result; a run holds the result of {known}"
-        raise DataReferenceError(msg)
-    return model
 
 
 def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
@@ -624,7 +478,7 @@ def _table(run: str, sidecar: RunSidecar, frame: pd.DataFrame) -> Table:
     return Table(
         frame=frame,
         name=sidecar.name,
-        settings=_settings(run, sidecar, _settings_model(sidecar.operation)),
+        settings=_settings(run, sidecar, settings_model(sidecar.operation)),
         provenance=_provenance(sidecar),
         notes=sidecar.notes,
     )

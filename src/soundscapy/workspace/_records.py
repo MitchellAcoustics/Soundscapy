@@ -368,7 +368,7 @@ def run_sidecar(
     frame : pandas.DataFrame
         The table written, ``result_frame(result)``; its hash is recorded.
     columns : sequence of PlainColumn, CategoryColumn or DatetimeColumn
-        The column kinds ``write_parquet`` returned for ``frame``.
+        The column kinds ``column_kinds(frame)`` returned.
     name : str
         The name to record.
 

@@ -44,7 +44,6 @@ if TYPE_CHECKING:
 
     from soundscapy.instrument.angles import Policy
     from soundscapy.instrument.lookup import Instruments
-    from soundscapy.profiles import ResolvedSettings, Sections
     from soundscapy.survey.read import Survey
 
 __all__ = ["ProjectionSettings", "project"]
@@ -460,72 +459,56 @@ def project(
     tiers, and the rule that a language without validated angles is not projected with
     another language's: [@mitchell2026translation], chapter 4.
     """
-    context = survey.project_context
-    resolution = _resolve_projection_settings(
+    return _project(
         survey,
+        dataset=survey.source.name,
         formulation=formulation,
         angles=angles,
         on_uncovered=on_uncovered,
         on_low_confidence=on_low_confidence,
-        settings=settings,
-        profile=profile,
-        project=None if context is None else context.settings,
-    )
-    return _project(
-        survey,
-        resolution,
         angle_sets=angle_sets,
+        settings=settings,
         carry=carry,
-        instruments=None if context is None else context.instruments,
-        dataset=survey.source.name,
+        profile=profile,
     )
 
 
-def _resolve_projection_settings(
+def _project(
     survey: Survey,
     *,
-    formulation: Formulation | _Unset,
-    angles: AngleSetRef | AngleSelection | str | _Unset,
-    on_uncovered: Policy | _Unset,
-    on_low_confidence: Policy | _Unset,
-    settings: ProjectionSettings | Mapping[str, object] | str | os.PathLike[str] | _Unset,
-    profile: str | _Unset,
-    project: tuple[str, Sections] | None,
-) -> ResolvedSettings[ProjectionSettings]:
-    """Resolve the projection settings, inheriting the profile the survey records.
+    dataset: str,
+    formulation: Formulation | _Unset = _UNSET,
+    angles: AngleSetRef | AngleSelection | str | _Unset = _UNSET,
+    on_uncovered: Policy | _Unset = _UNSET,
+    on_low_confidence: Policy | _Unset = _UNSET,
+    angle_sets: Sequence[AngleSet] | _Unset = _UNSET,
+    settings: ProjectionSettings | Mapping[str, object] | str | os.PathLike[str] | _Unset = _UNSET,
+    carry: Sequence[str] | _Unset = _UNSET,
+    profile: str | _Unset = _UNSET,
+) -> Coordinates:
+    """Project a survey as ``project()`` does, with the circumplex the survey carries.
 
-    ``project`` is a project's ``settings.toml`` pair, the layer ``resolve_settings`` ranks
-    just above the profile's section.
+    The keywords are ``project()``'s. The settings resolve under the profile the survey
+    records and the ``settings.toml`` pair of the survey's project context, the layer
+    ``resolve_settings`` ranks just above the profile's section; a named set resolves among
+    ``angle_sets``, then the context's instruments, then the shipped sets. ``dataset`` is
+    the origin segment's dataset name.
     """
+    context = survey.project_context
     # A survey built from a record without a profile (an earlier version's) inherits none.
     inherited: Any = survey.provenance.get("profile")
-    return resolve_settings(
+    resolution = resolve_settings(
         ProjectionSettings,
         "projection",
         keywords=_keywords(formulation, angles, on_uncovered, on_low_confidence),
         settings=settings,
         profile=profile,
         inherited=inherited,
-        project=project,
+        project=None if context is None else context.settings,
     )
-
-
-def _project(
-    survey: Survey,
-    resolution: ResolvedSettings[ProjectionSettings],
-    *,
-    angle_sets: Sequence[AngleSet] | _Unset,
-    carry: Sequence[str] | _Unset,
-    instruments: Instruments | None,
-    dataset: str,
-) -> Coordinates:
-    """Project a survey under resolved settings, with the circumplex the survey carries.
-
-    A named set resolves among ``angle_sets``, then ``instruments``, then the shipped sets.
-    ``dataset`` is the origin segment's dataset name.
-    """
     resolved_settings = resolution.settings
     passed = _passed_sets(angle_sets)
+    instruments = None if context is None else context.instruments
     sets, set_refs = _named_sets(resolved_settings.angles, passed, instruments)
     _check_language_mapped(survey, sets)
     circ = survey.circumplex

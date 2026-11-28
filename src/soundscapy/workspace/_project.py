@@ -74,7 +74,7 @@ from soundscapy.workspace._records import (
     ProjectFile,
     RegisteredFile,
 )
-from soundscapy.workspace._runs import prepare_run, stage_run
+from soundscapy.workspace._saving import prepare_run, stage_run
 from soundscapy.workspace._settings import save_settings
 from soundscapy.workspace._store import (
     read_checked,
@@ -335,7 +335,7 @@ def add_dataset(
     survey = _read(export_path, resolved, _read_options(read_options), context)
     data = export_path.read_bytes()
     actual = _unchanged(export_path, data, survey.source.hash, what="export")
-    status_kind, status_frame = prepare_run(survey)
+    status_frame, status_sidecar = prepare_run(survey, status)
     record = DatasetRecord(
         source=survey.source.name,
         raw_hash=actual,
@@ -352,7 +352,7 @@ def add_dataset(
         raw.write_bytes(data)
         _write_mapping(resolved, txn.staged(mapping_file(name)), instruments=context.instruments)
         write_text(txn.staged(dataset_file(name)), to_toml(record))
-        runs[status] = stage_run(txn, status, survey, status_kind, status_frame)
+        runs[status] = stage_run(txn, status, status_frame, status_sidecar)
         txn.commit(manifest.model_copy(update={"datasets": datasets, "runs": runs}))
     return survey
 
