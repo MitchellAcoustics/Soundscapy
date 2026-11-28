@@ -19,7 +19,10 @@ were applied on 2026-11-27, marked "Amended at S2 plan review" where they land: 
 rebases the spec on PRD draft 1.0 and plan draft 0.6: the CLI and mapping suggestion leave M1,
 narwhals and polars are dropped for pandas only, and FR-8.3 and FR-12.1 get their PRD 1.0 tests.
 §12 lists every edit; each lands where it is marked "Amended for PRD 1.0", and §12 overrides
-any passage it names that is not marked.
+any passage it names that is not marked. The spec defects found while planning S4
+(`design/plans/2026-11-28-m1-s4-workspace.md`), as the build refined them, were applied on
+2026-11-28, marked "Amended at S4 plan review" where they land: §6.3.4, §6.3.10, §6.5,
+§6.5.1, §6.10, §6.16, §6.18, §6.19 and §9 (S4). The draft number is unchanged by those.
 
 The sources to cite are in `design/literature/` (its `README.md` lists them):
 Mitchell, Aletta and Kang 2022 (JASA Express Letters), Aletta et al. 2024 (Applied Acoustics) and
@@ -983,6 +986,17 @@ two ISO profiles refuse it with `ProfileConstraintError`, because their formulat
 3. else the profile named by `extends` in a `settings=` file or in the project's `settings.toml`;
 4. else `sal-2026`.
 
+Amended at S4 plan review (applied 2026-11-28). The base profile is chosen in this order:
+an explicit `profile=`; else the `extends` of a `settings=` file, which ranks with an explicit
+profile (§11.4); else the profile recorded in the input's provenance; else the `extends` of the
+project's `settings.toml`; else `sal-2026`. The project's `extends` thus sits below the
+inherited profile, and it is never recorded as `profile_inherited`. A survey read inside a
+project (by `add_dataset` or `open_dataset`, §6.18) records the project's `extends` as its
+profile when nothing above names one, and `project` on it carries that profile over. Since
+`workspace.run` opens the dataset again on every run, an edit to `extends` changes the re-run's
+recorded profile; were the project read only inside `run`, the survey's recorded profile would
+outrank the edited `extends` and the edit would be ignored.
+
 Then each field takes the first value set in this order, highest first, and one `model_validate`
 runs on the result:
 
@@ -990,7 +1004,7 @@ runs on the result:
 |---|---|
 | 1 | explicit keyword arguments, or CLI options |
 | 2 | `settings=` (a model, a mapping of fields, or a settings file; the CLI's `--settings`). Amended at S2 plan review (applied 2026-11-27): a settings file needs `extends`, which arrives with profiles in S3. Until then `settings=` is a model or a mapping, as the signatures are typed; in S3 the type of every `settings=` parameter gains `| str | os.PathLike[str]` |
-| 3 | the project's `settings.toml` (inside `workspace.run` and the CLI only) |
+| 3 | the project's `settings.toml` (inside `workspace.run` and the CLI only). Amended at S4 plan review (applied 2026-11-28): also in `add_dataset` and `open_dataset`, which read the survey under its `[import]` section, and in `project` called on a survey that carries a project context (§6.5), which applies the context exactly as `run` does, so `project(open_dataset(p, d))` and `run(p, "project", d)` give equal coordinates but for when they were made and the origin's dataset name (§6.10). Its section is the lowest user layer: below the section of a `settings=` file, above the base profile's. The settings file is read as it stands when the survey is read, and an invalid value in it is reported against `settings.toml` |
 | 4 | the base profile's section |
 
 A keyword argument left at its sentinel default (`_UNSET`) does not override. An ISO profile raises
@@ -1192,7 +1206,9 @@ which is why the integrity error is `DataIntegrityError` (not `IntegrityError`, 
 | `DownloadError` | OSError | HTTP or connection failure |
 | `ProjectFormatError` | ValueError | project files missing, malformed or of an unknown format version |
 | `RunExistsError` | FileExistsError | `save_run` without `overwrite=True` |
-| `OutputFileLockedError` | PermissionError | the target file is open elsewhere (hint: close it in Excel) |
+| `ProjectEntryExistsError` | FileExistsError | the project already holds the entry being added: a dataset name, a context table's level (`add_table` without `overwrite=True`) or a registered angle set or circumplex label with other bytes; also a registered name that soundscapy ships, or one equal to a registered name after case-folding but spelled otherwise, and, at lookup, a registered label that the installed soundscapy also ships (§6.18). Amended at S4 plan review (applied 2026-11-28) |
+| `OutputFileExistsError` | FileExistsError | `export` or `export_run` without `overwrite=True` onto an existing file, or onto a parquet target whose `<stem>.json` exists (§6.16). Amended at S4 plan review (applied 2026-11-28) |
+| `OutputFileLockedError` | PermissionError | the target file is open elsewhere (hint: close it in Excel). Amended at S4 plan review (applied 2026-11-28): also a read-only target, refused on every system before anything is moved, and any project file a change cannot move or replace |
 
 | Warning | Fires |
 |---|---|
@@ -1202,7 +1218,10 @@ which is why the integrity error is `DataIntegrityError` (not `IntegrityError`, 
 | `PointsOutsideGridWarning` | once per `density` call when valid points fall outside the clip box; M1 coordinates stay in the square, so only a user-set clip narrower than the data triggers it |
 
 `FileFormatError`, `RunExistsError`, `AlignmentError` and `AxesError` are additions to the decision
-list; each has one raising condition at M1.
+list; each has one raising condition at M1. Amended at S4 plan review (applied 2026-11-28):
+`ProjectEntryExistsError` and `OutputFileExistsError` are additions too, so that an existing
+project entry and an existing export target each have their own error; `RunExistsError` stays
+for runs.
 
 ### 6.4 Survey mapping and coding (commitment 4, FR-1.3)
 
@@ -1389,6 +1408,21 @@ or `""` when not mapped), `status: Status`, `settings: ImportSettings`, `source:
 SourceRef(name, hash, read_options)`, `provenance`. Methods: `n`, `to_frame()` (the data with
 `ssp_response_id` and status columns, as a pandas frame; amended for PRD 1.0, 2026-11-27), `select(mask)`.
 
+Amended at S4 plan review (applied 2026-11-28). A `Survey` has two more fields, and `select`
+keeps both. `circumplex: Circumplex` is the instrument the mapping names, looked up once when
+the survey is read (among a project's registered circumplexes, then the shipped ones, §6.18);
+`project` uses it without looking the name up again, so a survey on a registered instrument
+reaches `project` outside `workspace.run`. The survey's `data_refs` record it with its shipped
+pin or its registered file's hash. `project_context: ProjectContext | None = None` is, for a
+survey read by `add_dataset` or `open_dataset`, what it carries from its project: the project's
+`settings.toml` as read at that moment (the profile it extends and its sections) and the
+project's registered circumplexes and angle sets. `project` applies it exactly as
+`workspace.run` does (§6.3.4 rank 3; angle sets resolve from `angle_sets=`, then the registered
+ones, then the shipped ones). A survey read outside a project carries `None`. Instruments travel
+as this value, passed down explicitly, never through a module-level registry, and the value
+holds only the project folder and each registered file's hash, so a survey carrying it can be
+pickled and deep-copied.
+
 #### 6.5.1 Location and session tables (FR-1.4)
 
 Plan §4.4's minimal hierarchy: a dataset may carry optional location and session tables, keyed by
@@ -1398,6 +1432,40 @@ the mapping's id columns and joined only on request. Any level may be missing.
 |---|---|
 | `survey.join_context(data, table, level)` | `data` is a `Survey` or a `Coordinates`, the two records that carry id roles; anything else raises `TypeError`. `level` is `"location"` or `"session"`. `table` is a frame (or a path, read as text like §6.5) whose key column has the name the mapping gives that id role. Returns a `Table`, one row per response in `data`'s row order: `response_id`, the role's key, and the table's other columns, left-joined. A role the mapping does not name raises `MappingError`; a duplicate key in `table` raises `DuplicateResponseIdError` naming the key; a key in `data` absent from `table` gives nulls, and the `Table.notes` count the unmatched keys and rows; a column name already present raises `ColumnCollisionError`. One INFO log line gives the level, the matched and unmatched counts, as `attach` does (§6.16) |
 | `workspace.add_table(project, dataset, level, path)` | Copies the file byte for byte to `datasets/<name>/context/<level>.<suffix>`, records its hash in `dataset.toml` and the manifest, and validates the key column against the dataset's mapping |
+
+Amended at S4 plan review (applied 2026-11-28), from what was built:
+
+- `join_context` is a top-level name. The result's settings are `ContextJoinSettings(level)`
+  (a FrozenModel, `level: Literal["location", "session"]`; another level raises
+  `SettingsError`), and its provenance records the table's hash under
+  `provenance["input_hashes"]["table"]` (the file's hash for a path, `frame_hash` for a frame)
+  and carries `data`'s response id rule, read options and skipped quality rules, so `attach`
+  can add the joined columns to the user's frame (§6.16). A saved run of the result reads back
+  with its settings validated into `ContextJoinSettings` (§6.18).
+- A key is matched as text: each cell stripped, and in a float column a whole number read as
+  the integer's text (`1.0` as `"1"`). A blank or null key in the table raises
+  `MissingResponseIdError` naming its row; a response with a blank key matches no row, and the
+  notes count those rows apart from the rows whose key is not in the table.
+- The table's numpy boolean and integer columns come out as pandas' nullable `"boolean"` and
+  `"Int64"` whether or not a response is unmatched, so a null is `pd.NA`, integers stay exact
+  and the dtype does not depend on the data; every null of an object column is `None`.
+- A table column other than the key that is named `response_id` or starts with `ssp_` raises
+  `ColumnCollisionError`.
+- A table file is a UTF-8 `.csv` (comma-separated) or `.tsv` (tab-separated), the two text
+  formats of §6.5, read with every cell as text; another suffix (`.txt` and `.xlsx` included)
+  raises `FileFormatError`, and a file that is not UTF-8 raises `EncodingError` whose hint
+  says to re-save it as UTF-8. Context tables from xlsx, and read options for them, arrive
+  with S7.
+- `workspace.add_table(project, dataset, level, path, *, overwrite=False)` takes the same files
+  and checks the key column's name against the dataset's `mapping.toml` (`MappingError` naming
+  the role or the column). A level the dataset already holds raises `ProjectEntryExistsError`
+  unless `overwrite=True`, which removes the old file. The copy, the record and the manifest
+  change together (§6.18).
+- `workspace.context_table(project, dataset, level) -> Path` returns the stored table once its
+  bytes match the recorded hash (`DataIntegrityError` naming both hashes otherwise), so
+  `join_context(open_dataset(p, d), context_table(p, d, "location"), "location")` joins the
+  project's own table. A level not added raises `DataReferenceError` listing the dataset's
+  tables.
 
 `correlate(..., features=<table>, on="location")` takes the joined `Table`, and `attach` adds its
 columns to the user's frame, so course case 2's site-level variables need no special code. Recording
@@ -1785,6 +1853,9 @@ provenance itself (plan Appendix A is updated, §11.1).
 (project dataset name, file name or `"frame"`), `n: int`, `input_hash`, `mapping_hash`,
 `effective_scale: Scale`, `angle_sets: tuple[str, ...]` (labels used), `settings_hash`. Each segment
 keeps its own scale, angle sets and settings hash, so pooling at M2 changes no stored shape.
+Amended at S4 plan review (applied 2026-11-28): `dataset` is the project's dataset name inside
+`workspace.run` only; `project` called directly records the name of the survey's source file,
+also on a survey `open_dataset` returned, whose source is its raw file.
 
 Methods: `n`, `n_valid` (module functions with the same names exist and are the one definition),
 `to_frame()` (labels plus `ssp_<axis id>` columns, as a pandas frame; amended for PRD 1.0, 2026-11-27: `like` is removed),
@@ -2130,6 +2201,31 @@ Both live in `workspace._io` and are re-exported at the top level; the core neve
 `export` accepts a `Table`, `Coordinates` (via `to_frame`), `Survey` (its status frame), `Densities`
 or `ContourSet` (§6.12). A target held open elsewhere raises `OutputFileLockedError`.
 
+Amended at S4 plan review (applied 2026-11-28), from what was built. The signature is
+`export(result, path, *, overwrite=False)`; the suffix is matched in any letter case, and the
+frame's index is not written.
+
+- A `Survey`'s status frame is the columns `ssp_response_id`, `ssp_included`, `ssp_reasons`
+  and `ssp_flags`.
+- `.csv` is UTF-8 with BOM and `\n` line ends on every platform.
+- `.xlsx` is written through openpyxl directly, never `pandas.to_excel`. Text cells are always
+  stored as text, so a value such as `"=1+1"` never becomes a formula; a missing value is an
+  empty cell. The `settings` sheet holds each dotted key with its value (a non-scalar as JSON
+  text) and the `provenance` sheet each dotted key with its value as JSON text. A cell holding
+  bytes, an infinite number or a character Excel cannot store (a control character other than
+  tab, line feed and carriage return, a lone surrogate, U+FFFE or U+FFFF), and an `extra`
+  table whose name cannot name a sheet (1 to 31 characters, none of `\ / ? * : [ ]`, no
+  apostrophe at either end, distinct from every other sheet name ignoring case), raise
+  `FileFormatError` naming the cell or the sheet.
+- `.parquet` writes the table and `<stem>.json`, the run sidecar of §6.18, together or not at
+  all.
+- An existing target, or for parquet an existing `<stem>.json`, raises `OutputFileExistsError`
+  unless `overwrite=True`, since the sidecar may be the user's own file. A read-only target
+  raises `OutputFileLockedError` on every system, before anything is moved; Windows alone
+  refuses a file open in Excel. Every file is written to a temporary file in the target's
+  folder and moved into place, so a failed export leaves an existing file as it was. Any other
+  suffix raises `FileFormatError`.
+
 `attach(frame, result)` appends `ssp_` columns for `Coordinates` (`ssp_<axis>`, status, language,
 angle set) or a per-response `Table` (each column except `response_id` and the status columns,
 prefixed `ssp_`, so `who5` adds `ssp_who5_*`) to the user's frame, in the user's library, returning
@@ -2145,6 +2241,12 @@ a new frame. It aligns on the response id, by the rule the result's
 one INFO log line, since a plain frame cannot carry it. There is no hash fallback. The docs
 recommend attaching to `survey.data` (returned in the user's library), which always aligns.
 `attach` never overwrites (`ColumnCollisionError`).
+
+Amended at S4 plan review (applied 2026-11-28): `attach` on a per-response `Table` is built in
+S4, for the `Table` that `join_context` returns (§6.5.1). A per-response `Table` is one with a
+`response_id` column; any other `Table` raises `AlignmentError`. Its columns are added in their
+order, and a numpy boolean or integer column is added as pandas' nullable `"boolean"` or
+`"Int64"` whether or not every frame row matches.
 
 ### 6.17 CLI (FR-14.1, FR-14.5)
 
@@ -2195,17 +2297,23 @@ explicit name fails). Tests use
 **Normative** layout; `workspace/_layout.py` alone knows these names.
 
 ```
+# Amended at S4 plan review (applied 2026-11-28): settings.toml pins the profile's version, as
+# save_settings writes it; the manifest lists circumplexes too; .gitattributes, .staging/ and
+# circumplexes/ are added; mapping.draft.toml goes with suggest_mapping (§12); <table> is
+# coordinates, table or status.
 <project>/
   soundscapy-project.toml        # format = 1, created_utc, soundscapy_version
-  settings.toml                  # extends = "sal-2026", plus overrides
-  manifest.json                  # datasets, runs, angle sets: names, hashes, versions
+  settings.toml                  # extends = "sal-2026@1", plus overrides
+  manifest.json                  # datasets, runs, angle sets, circumplexes: names, hashes, versions
+  .gitattributes                 # "-text" on datasets/, angle_sets/, circumplexes/: git keeps their bytes
+  .staging/<random>/             # only while a change is written, or after one was interrupted
   angle_sets/<name>/<version>.toml
+  circumplexes/<name>/<version>.toml
   datasets/<name>/
     raw/<original file name>     # byte-for-byte copy
     context/<level>.<suffix>     # optional location or session table, byte-for-byte (§6.5.1)
     dataset.toml                 # resolved read options, raw and context hashes, n_rows, source name
     mapping.toml
-    mapping.draft.toml           # only while a draft is pending
   runs/<run>/
     <table>.parquet              # also ContourSet vertices (§6.12)
     <table>-<k>.parquet          # a Densities run: one per group, k the zero-padded group index
@@ -2238,6 +2346,108 @@ uses the current inputs and settings: an existing run's sidecar is a record, nev
 Coordinates sidecars store the circumplex and origin, so `read_coordinates` rebuilds an equal
 object.
 
+Amended at S4 plan review (applied 2026-11-28), from what was built; where the paragraph above
+differs, this wins.
+
+**Functions.**
+
+- `init_project(path) -> Path` creates the layout above in a new or empty folder (one holding
+  only `.DS_Store`, `Thumbs.db` or `desktop.ini` counts as empty); any other existing folder,
+  a project included, raises `ProjectFormatError`. `settings.toml` extends `"sal-2026@1"` with
+  no overrides. Every other function given a folder without a valid `soundscapy-project.toml`,
+  or one of another `format`, raises `ProjectFormatError`.
+- `add_dataset(project, name, source, mapping, *, read_options=_UNSET) -> Survey`. `mapping`
+  (a `SurveyMapping` or a mapping file) is required: there is no `accept_suggestion` and no
+  `mapping.draft.toml`, since `suggest_mapping` left M1 (§12). `source` is a path (a frame
+  raises `TypeError`). The survey is read under `settings.toml` first; only then are the raw
+  copy, `mapping.toml`, `dataset.toml` (source name, raw hash, resolved read options, `n_rows`,
+  context entries) and the status run `<name>-status` written, in one change. It takes no
+  settings keywords, so a `ScaleViolationError` from `add_dataset` or `open_dataset` carries a
+  hint naming `on_scale_violation` under `[import]` in `settings.toml`, which applies to every
+  dataset in the project. A dataset name the project holds raises `ProjectEntryExistsError`;
+  an existing `<name>-status` run raises `RunExistsError`.
+- `open_dataset(project, name) -> Survey` checks the raw file against `dataset.toml`
+  (`DataIntegrityError` naming the file and both hashes), then re-reads it with the recorded
+  read options under `mapping.toml` and `settings.toml` as they now stand. An unknown name
+  raises `DataReferenceError` listing the datasets. The survey carries its project context
+  (§6.5).
+- `register_angle_set(project, path)` and, beside it, `register_circumplex(project, path)`
+  validate the file (`read_angle_set`, `read_circumplex`), copy it byte for byte to
+  `angle_sets/<name>/<version>.toml` or `circumplexes/<name>/<version>.toml` under the name and
+  version it declares, and record its hash in the manifest. `ProjectEntryExistsError` refuses a
+  name that any shipped angle set or circumplex uses, in any version; a name equal to a
+  registered one after case-folding but spelled otherwise, in any version; and a label equal
+  to a registered one after case-folding with other bytes (the message names both hashes).
+  Registering the same bytes again changes nothing.
+- **Lookup.** Inside the workspace, circumplexes resolve from the project's registered files,
+  then the shipped ones; angle sets from `angle_sets=`, then the registered ones, then the
+  shipped ones. A registered file is hash-checked each time a lookup reaches it: bytes that no
+  longer match the manifest raise `DataIntegrityError` naming the file, both hashes and the
+  remedy (restore the registered bytes, or register the edited file under a new version). A
+  registered label that the installed soundscapy also ships, because a later release added it,
+  raises `ProjectEntryExistsError` at lookup. Provenance records a registered file as `{kind,
+  name, version, hash}` with its file hash. `circumplex()` and `angle_set()` see shipped data
+  only, so registering never changes what they return. `read_coordinates` reads no registered
+  or shipped file, so a saved run still reads back after a registered instrument changed.
+- `add_table(project, dataset, level, path, *, overwrite=False)` and `context_table(project,
+  dataset, level) -> Path`: §6.5.1.
+- `run(project, operation, dataset, *, name=_UNSET, overwrite=False, **kwargs) -> Coordinates`.
+  `"project"` is its only operation at M1 (S5 and S6 add theirs); another raises
+  `DataReferenceError` listing the operations. The operation, the dataset, the run's name and
+  `overwrite` are checked first; then `run` opens the dataset again as `open_dataset` does,
+  resolves the operation's settings with `settings.toml` at rank 3 (§6.3.4) and the registered
+  instruments as a lookup source, calls the operation with the forwarded keywords (`project`'s
+  own), and saves the result under `name` (by default `<dataset>-<operation>`) as `save_run`
+  saves it. Inside `run`, an origin segment's `dataset` is the project's dataset name (§6.10).
+- `save_run(project, name, result, *, overwrite=False)` takes a `Table`, `Coordinates` or
+  `Survey`; `<table>` is `coordinates`, `table` or `status` (the status frame of §6.16). An
+  overwrite whose old files cannot be moved aside raises `OutputFileLockedError` and keeps the
+  old run. `read_run(project, name) -> Table` validates the sidecar's settings into the model of
+  the operation that made the result (`read_survey`: `ImportSettings`; `project`:
+  `ProjectionSettings`; `join_context`: `ContextJoinSettings`); a table whose hash differs from
+  the one its sidecar or the manifest records raises `DataIntegrityError`, and an unknown run
+  raises `DataReferenceError` listing the runs. `read_coordinates` on a run of another kind
+  raises `ProjectFormatError` naming its kind.
+- `export_run(project, run, path, *, overwrite=False)` reads the run, hash-checked, and writes
+  it as `export` does (§6.16).
+
+**Staged changes.** Every change to a project is validated in memory, then written into a
+staging folder `.staging/<random>/`. Committing writes a journal there (what it moves in, what
+it moves aside, the folders it creates and the hash of the manifest it replaces), moves aside
+whatever it replaces or removes, moves the staged files and folders into place, and replaces
+`manifest.json` last, through a temporary file and `os.replace`. That replacement is the
+commit point: a failure before it moves everything back, so a failed or interrupted call leaves
+the project as it was. A change interrupted mid-commit (the process killed) is settled by the
+next change from its journal: if the manifest still has the recorded hash, what was moved in
+goes back out and the old copies go back in; otherwise the old copies are deleted. Readers
+trust only what the manifest lists; a file or folder it does not list is ignored, and replaced
+by the next write of that name. One process writes to a project at a time; M1 has no lock.
+
+**Frozen and editable files.** Frozen, and hash-checked whenever they are used, with
+`DataIntegrityError` naming the file and both hashes: raw files, context tables and registered
+files (the `h1` hash of their bytes, recorded in the manifest and, for a dataset's files, in
+its `dataset.toml`) and run tables
+(the frame hash, recorded in the sidecar and the manifest). Editable, read as they stand on the
+next open or run, with each edit recorded through the result's `profile`, `overrides` and
+`mapping_hash`: `settings.toml` and `mapping.toml`. `dataset.toml` is written only by the
+workspace and validated on read (`ProjectFormatError` when malformed).
+
+**Names.** A dataset or run name, and the name and version a registered file declares, is 1 to
+64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, not ending in `.`,
+and not a Windows device name (`con`, `prn`, `aux`, `nul`, `com0` to `com9`, `lpt0` to
+`lpt9`), alone or before a dot. Two names equal after case-folding are the same name, since
+macOS and Windows file systems ignore case. A name breaking the rule raises
+`ProjectFormatError` before anything is written. A dataset name has at most 57 characters, so
+that its status run `<name>-status` keeps to 64. The export's file name, which its raw copy
+keeps, must be one macOS, Linux and Windows all accept: not empty, `.` or `..`; none of `/`,
+`\`, `:`, `*`, `?`, `"`, `<`, `>`, `|` or a control character; no space or `.` at its end; not a
+Windows device name before a dot. Another raises `FileFormatError` whose hint says to rename
+the file.
+
+**Writes.** Every file the workspace writes goes to a temporary file in its folder and is moved
+in with `os.replace`; a `PermissionError` becomes `OutputFileLockedError` naming the path. TOML
+and JSON files are UTF-8 with LF line ends on every platform.
+
 ### 6.19 Runtime dependencies at M1
 
 Each is added with `uv add` and its reason in the commit message; the `lowest` CI job proves the
@@ -2249,7 +2459,7 @@ floors.
 | scipy | 1.15 | BSD-3-Clause | `gaussian_kde`, `stats` tests |
 | contourpy | 1.2 | BSD-3-Clause | contour polygons without matplotlib (the core imports it, so it is declared) |
 | pandas | 2.2.1 | BSD-3-Clause | frames from paths; Anaconda course laptops have 2.2. (Amended at S1 plan review, 2026-10-31: 2.2.0 warns on import when pyarrow is absent, which it is in the `lowest` job until slice S4 adds pyarrow, and the warning is fatal under `filterwarnings = ["error"]`; 2.2.1 does not warn.) |
-| pyarrow | 15 | Apache-2.0 | parquet (owner row #6) |
+| pyarrow | 16 | Apache-2.0 | parquet (owner row #6). (Amended at S4 plan review (applied 2026-11-28): the floor rises from 15 because pandas 3.1 refuses to read or write parquet with a pyarrow below 16. soundscapy imports it only inside the functions that write or read parquet, so `import soundscapy` and `project` work without it.) |
 | pydantic | 2.7 | MIT | settings and value types |
 | matplotlib | 3.10.7 | Matplotlib licence (PSF-based) | plotting. (Amended at S1 plan review, 2026-10-31: 3.10.0 to 3.10.6 emit `PyparsingDeprecationWarning` on import against pyparsing 3.3.) (Amended 2026-11-01, PR #171: the default palette no longer needs `petroff10`; the 3.10.7 floor stays for the pyparsing reason.) |
 | seaborn | 0.13.2 | BSD-3-Clause | the default group colours, `color_palette("colorblind")` (§6.15); imported lazily inside `plot` only. 0.13.2 is the latest release and requires only numpy, pandas and matplotlib, all already here; it imports scipy and statsmodels too when they are installed. Measured warm on macOS (2026-11-01), `import seaborn` takes about 60 ms once pyplot is loaded, about 160 ms after only matplotlib and pandas (it imports pyplot), and about 550 ms with scipy installed (it imports `scipy.stats` and `scipy.cluster`); it is paid once, on the first default-coloured plot (§6.15). (Added 2026-11-01, owner comment on PR #171; checked to import cleanly under `-W error` at the `lowest-direct` floors: numpy 1.26.0, pandas 2.2.1, matplotlib 3.10.7.) |
@@ -2257,7 +2467,7 @@ floors.
 | tqdm | 4.66 | MPL-2.0 AND MIT | pooch's progress bar needs it, and owner decision #4 makes `tqdm.auto` the default reporter; so core at M1, not M3 (a call made here, §11.2; a plan §5 edit, §11.1) |
 | click | 8.2 | BSD-3-Clause | CLI; 8.2 is the first with `CliRunner` stderr always separate. (Amended for PRD 1.0, 2026-11-27: joins at M3 with the CLI, not M1.) |
 | tomlkit | 0.13.1 | MIT | writing mapping drafts with TODO comments. (Amended at S1 Task 12, 2026-10-31: 0.13.0 writes different bytes for a mapping with non-default fields, so `write_mapping` does not round-trip byte for byte; 0.13.1 to 0.14.0 match.) |
-| openpyxl | 3.1 | MIT | Excel read and write (one library; called directly, so no Pandas4Warning) |
+| openpyxl | 3.1.3 | MIT | Excel read and write (one library; called directly, so no Pandas4Warning). (Amended at S4 plan review (applied 2026-11-28): the floor rises from 3.1 because 3.1.0 to 3.1.2 call `datetime.utcnow()`, which warns on Python 3.12 and later, and the warning is fatal under `filterwarnings = ["error"]`. Imported only inside the functions that write xlsx; S4 writes it, S7 reads it.) |
 
 The licence column records each runtime dependency's licence (NFR-7), read from PyPI metadata on
 2026-10-31: `License-Expression` where the package sets it, else its `License` field or classifier
@@ -2808,7 +3018,7 @@ slice ends with the AGENTS.md sequence: `task check`, then `/simplify`, then `/c
 | S1 Thin slice, contracts first | (a) errors, `_model`, hashing with golden vectors, provenance envelope, `_log`, `_frames`, `Status`, namespace constants, `_data` registry with hash pins; (b) `Scale`, `Axis`, `Circumplex`, `iso-12913-outdoor/1.toml`; (c) the projection kernel on bare numpy; (d) the subset generator and CSV, a minimal `SurveyMapping` (attributes, ids, language), `read_survey` from a path, `response_id`, `Coding`; (e) `project` with equal angles, `Coordinates`, `OriginSegment`, `attach`; (f) `plot.scatter`, `load_isd(subset=True)`, the new `_quickstart.py`. Then ADRs: Coordinates carries settings, response_id, the `ssp_` namespace, h1 hashing. Built with narwhals; §12's pandas-only rework lands before S4 | the science tests for exhaustive equality, bounds, neutral, constant shift and 2019 hand values pass; hash vectors, TOML round-trips, pandas 2.2, pandas 3.x and polars frame tests and the lazy-frame `TypeError` pass; `sspy.plot.scatter(sspy.project(sspy.load_isd(subset=True), angles="equal"), by="location")` returns Axes whose offsets equal xy; import is silent; `task check` passes |
 | S2 Status, quality, full mapping | all construct groups, flags, carry; missing codes, value maps, reverse; `ScaleViolationError` and `exclude`; `QualitySettings` with every rule; `read_survey`'s `quality`, `on_scale_violation` and `settings` (a model or a mapping; settings files arrive in S3); the pull-request trigger of `nightly.yml` (§5.6.2); the course dataset, its generator, mapping and loader (§6.20.4) | (amended at S2 plan review, applied 2026-11-27) subset counts pinned in the default run: 1552 rows, 16 `incomplete_attributes`, 0 `all_identical`, 10 `all_midpoint`, 0 `excessive_missing`, 8 `under_age`, 16 excluded (§6.7); full-ISD counts pinned in the nightly `network` test; the row-count property holds; every allowed rule × action pair tested and every disallowed pair refused (§6.7); the FR-1.5 acceptance test passes on the subset (default run) and is in place nightly on the full ISD; the course dataset reads through its mapping; each course row equals its ISD row nightly (§7.5) |
 | S3 Angle sets, profiles, settings, labels | `AngleSet` with tier-only languages, `AngleSelection`, the resolver, `aletta-2024@1` and its generator (with the Table 2 tiers), `satp@1.5` from the chapter notes, the three profiles as versioned files (`<id>@1`, `sal-2026@1` on `satp@1.5`), the precedence rule, overrides and profile carry-over, `save_settings`, `angle_sets=` recorded in full (`register_angle_set` moved to S4 at S3 plan review, 2026-11-28: it needs the project directory), the synthetic three-tier set (`qaa` to `qad`); the `aletta2024` formulation in the kernel and the `Literal` (§6.9.1); the synthetic indoor test circumplex of §7.6 under `tests/` (PRD 1.0 FR-2.0), which every later slice's analysis and plot tests also run; the translated labels of §6.2.3 transcribed into `iso-12913-outdoor/1.toml`, then checked cell by cell by the second agent pass; the §11.4 Table A.1 fixture `tests/science/fixtures/iso12913_3_table_a1.csv` (scale labels and direction per part, the 0.x wording until the owner's check) and a test comparing the shipped `[scale.labels]` with it (amended at S1 plan review, 2026-10-31: §11.4's row was in no slice) | the committed aletta and satp files match their pins and their sources offline (§7.2), and the aletta file regenerates byte-identically in the nightly `reference` run; error, exclude and equal paths tested on the synthetic three-tier set and the mixed-language subset sites; tier-only languages resolve as uncovered and name their tier; the 2019 profile carry-over test passes; the Medium warning fires once for cmn; `iso2019` refused on 1..7; the aletta2024 formulation passes its hand values, its 45° reduction and its neutral-off-origin property, and the ISO profiles refuse it; the 18 sourced languages have labels with a citation and the gap languages fall back to English; every model round-trips through TOML with an equal hash |
-| S4 Workspace | §6.18, `export`, `export_run`, `add_table` and `join_context` on `Survey` and `Coordinates` (§6.5.1), the precedence rule with `settings.toml` at rank 3, `register_angle_set` and the project's `angle_sets/` and `circumplexes/` as a lookup source (moved from S3 at S3 plan review, 2026-11-28) | init, add, project, save, then reopening and reading the run gives identical coordinates; re-running uses current settings and never the old sidecar; tampered raw raises; each sidecar validates back into its settings model (`read_coordinates` into `ProjectionSettings`); a location table joins without changing the row count |
+| S4 Workspace | §6.18, `export`, `export_run`, `add_table` and `join_context` on `Survey` and `Coordinates` (§6.5.1), the precedence rule with `settings.toml` at rank 3, `register_angle_set` and the project's `angle_sets/` and `circumplexes/` as a lookup source (moved from S3 at S3 plan review, 2026-11-28); `register_circumplex` beside it, `context_table`, and `attach` on a per-response `Table` (§6.16), which §6.5.1 relies on (Amended at S4 plan review (applied 2026-11-28): no slice row listed `attach` on a `Table`) | init, add, project, save, then reopening and reading the run gives identical coordinates; re-running uses current settings and never the old sidecar; tampered raw raises; each sidecar validates back into its settings model (`read_coordinates` into `ProjectionSettings`); a location table joins without changing the row count |
 | S5 Distribution and density plots | `Region`, `describe`, `density` returning `Densities` (grouped by the `DensitySettings.by` field, with `z_points`), `contours` per group, `ContourSettings`, `marginals`, the per-group parquet and set sidecar of §6.12, the `Density` and `Densities` hash vectors, `save_figure`, the N rule, `plot.density`, `plot.fraction_contour`, `plot.joint`, the colour-vision test of §7.6 | seaborn grid, levels and line contours match to 1e-9; `enclosed_share` equals the share of points with `z_points >= level`; Σ quadrant proportion + `boundary_share` = 1; `read_density` and `read_contours` rebuild equal records; N < 30 warn, refuse and fallback tested; import contracts kept |
 | S6 Part 3 statistics and item plots | `item_statistics`, `response_shares`, `correlate`, `compare_groups`, `who5`, `source_profile`, each with every number-changing argument a settings field (§6.13, §6.14), the shared inclusion rule, `plot.likert`, `plot.radar` with `AxesError`, the statsmodels how-to | Spearman identity; `include` and every other choice recorded on every result; effect-size hand cases; FR-2.6a fields present; the WHO-5 network test passes nightly |
 | S7 Intake breadth | xlsx, delimiter sniffing, encodings, `ReadOptions.header_row` and `skip_rows`, label detection, templates, the messy-export fixture. (Amended for PRD 1.0, 2026-11-27: `suggest_mapping`, the schema tables, TOML drafts and Qualtrics detection leave M1, §6.6.) | FR-1.1 and FR-1.2 acceptance tests pass; multi-sheet without `ReadOptions.sheet` raises |
