@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import pickle
 import re
 
 import pytest
@@ -109,3 +111,20 @@ def test_using_instruments_never_changes_what_the_shipped_loaders_return():
         circumplex("indoor-test", "1")
     with pytest.raises(DataReferenceError, match="synthetic-tiers"):
         angle_set("synthetic-tiers", "1")
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        lambda value: pickle.loads(pickle.dumps(value)),  # noqa: S301  # bytes made by this test
+        copy.deepcopy,
+    ],
+    ids=["pickle", "deepcopy"],
+)
+def test_instruments_survive_pickling_and_deep_copying(duplicate):
+    # A project's surveys carry their instruments to worker processes and through copies.
+    indoor, synthetic = _indoor(), _synthetic()
+    copied = duplicate(Instruments(circumplexes=[indoor], angle_sets=[synthetic]))
+    assert copied.get_circumplex("indoor-test", "1") == indoor
+    assert copied.get_angle_set("synthetic-tiers", "1") == synthetic
+    assert copied.get_circumplex("iso-12913-outdoor", "1") is None

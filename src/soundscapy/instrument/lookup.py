@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import dataclasses
 import os
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
 from soundscapy import _data
@@ -62,12 +61,14 @@ class Instruments:
         circumplexes: Iterable[tuple[Circumplex, str]] = (),
         angle_sets: Iterable[tuple[AngleSet, str]] = (),
     ) -> None:
-        self._circumplexes = MappingProxyType(
-            {(circ.name, circ.version): (circ, digest) for circ, digest in circumplexes}
-        )
-        self._angle_sets = MappingProxyType(
-            {(found.name, found.version): (found, digest) for found, digest in angle_sets}
-        )
+        # Plain dicts, never handed out, so a survey carrying this value can be pickled
+        # (sent to a worker process) and deep-copied; a mapping proxy can be neither.
+        self._circumplexes = {
+            (circ.name, circ.version): (circ, digest) for circ, digest in circumplexes
+        }
+        self._angle_sets = {
+            (found.name, found.version): (found, digest) for found, digest in angle_sets
+        }
 
     def get_circumplex(self, name: str, version: str) -> tuple[Circumplex, str] | None:
         """Return a registered circumplex and its file hash.

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import pickle
 
 import numpy as np
 import pytest
@@ -426,6 +428,34 @@ def test_a_passed_set_beats_a_registered_set_of_the_same_label(synthetic_survey)
     (set_ref,) = [ref for ref in _data_refs(coords) if ref["kind"] == "angle_set"]
     assert set_ref["hash"] == hash_json(passed)
     assert set_ref["content"] == passed.model_dump(mode="json", by_alias=True)
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        lambda value: pickle.loads(pickle.dumps(value)),  # noqa: S301  # bytes made by this test
+        copy.deepcopy,
+    ],
+    ids=["pickle", "deepcopy"],
+)
+def test_a_survey_in_a_project_projects_the_same_after_pickling_or_deep_copying(
+    synthetic_survey, duplicate
+):
+    # A project's surveys are handed to worker processes, which receive a pickled copy.
+    survey = _in_project(synthetic_survey, {"projection": {"angles": {"on_uncovered": "exclude"}}})
+    copied = duplicate(survey)
+    with medium_warning():
+        original = project(survey, angles=LABEL, on_low_confidence="exclude")
+    with medium_warning():
+        again = project(copied, angles=LABEL, on_low_confidence="exclude")
+    np.testing.assert_array_equal(again.xy, original.xy)  # exact: the same inputs and settings
+    assert again.labels.keys() == original.labels.keys()
+    for column, values in original.labels.items():
+        np.testing.assert_array_equal(again.labels[column], values)
+    assert again.origin == original.origin
+    assert again.settings == original.settings
+    stamp = {"created_utc": None}
+    assert {**again.provenance, **stamp} == {**original.provenance, **stamp}
 
 
 # --- shipped sets on real surveys ---------------------------------------------------------------
