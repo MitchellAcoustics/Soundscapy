@@ -210,6 +210,29 @@ def test_a_column_name_that_is_not_text_is_refused(tmp_path):
     assert not path.exists()
 
 
+def _append_a_byte(data: bytes) -> bytes:
+    # The file no longer ends with b"PAR1", so pyarrow finds no footer (ArrowInvalid).
+    return data + b"\x00"
+
+
+def _overwrite_the_footer(data: bytes) -> bytes:
+    # A parquet file ends with its footer, the footer's length in 4 bytes and b"PAR1".
+    # Garbling the footer's start keeps the end intact, so pyarrow finds the footer but
+    # cannot decode it (OSError).
+    start = len(data) - 8 - int.from_bytes(data[-8:-4], "little")
+    return data[:start] + b"\xff" * 16 + data[start + 16 :]
+
+
+@pytest.mark.parametrize("damage", [_append_a_byte, _overwrite_the_footer])
+def test_reading_a_damaged_file_raises_a_file_format_error_naming_it(tmp_path, damage):
+    path = tmp_path / "table.parquet"
+    columns = write_parquet(pd.DataFrame({"a": [1.0, 2.0]}), path)
+    path.write_bytes(damage(path.read_bytes()))
+    with pytest.raises(FileFormatError, match=re.escape(repr(str(path)))) as err:
+        read_parquet(path, columns)
+    assert "changed or damaged" in err.value.hint
+
+
 def test_reading_refuses_a_file_whose_columns_differ_from_the_kinds(tmp_path):
     path = tmp_path / "table.parquet"
     write_parquet(pd.DataFrame({"a": [1.0]}), path)

@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, get_args
 
-from soundscapy._frames import columns_float, frame_hash, numpy_column, read_parquet
+from soundscapy._frames import array_kind, columns_float, frame_hash, numpy_column, read_parquet
 from soundscapy._model import FrozenModel, validate
 from soundscapy.distribution.coordinates import Coordinates
 from soundscapy.errors import (
@@ -53,6 +53,8 @@ _OPERATION_SETTINGS: Final[dict[str, type[FrozenModel]]] = {
     "join_context": ContextJoinSettings,
 }
 _KINDS: Final[tuple[ResultKind, ...]] = get_args(ResultKind)
+# The column kinds a label can be saved as and read back as the array it was.
+_LABEL_KINDS: Final = frozenset({"boolean", "float64", "text"})
 _CHANGED_HINT: Final = (
     "the run's files were changed after it was saved; save the result again, or run the "
     "operation again"
@@ -101,8 +103,9 @@ def save_run(
         If the project holds a run of that name and ``overwrite`` is false.
     TypeError
         If ``result`` is not a ``Table``, ``Coordinates`` or ``Survey``, a column holds
-        values no saved column kind describes, or the provenance holds a value that is
-        not JSON.
+        values no saved column kind describes, a ``Coordinates`` label is not a bool,
+        float64 or text array, which would not read back as the array it was (the
+        message names the label), or the provenance holds a value that is not JSON.
     ValueError
         If the provenance records no operation as text, or holds a non-finite float.
     DataReferenceError
@@ -129,6 +132,8 @@ def save_run(
     run = name if existing is None else existing
     kind = result_kind(result)
     frame = result_frame(result)
+    if isinstance(result, Coordinates):
+        _check_labels(result)
     runs = dict(manifest.runs)
     with transaction(root) as txn:
         folder = txn.stage_folder(run_dir(run))
@@ -171,8 +176,8 @@ def read_run(project: str | os.PathLike[str], name: str) -> Table:
     ------
     ProjectFormatError
         If ``project`` is not a project; if the run's folder does not hold exactly one
-        sidecar; or if the sidecar is not UTF-8 JSON describing the table, or its
-        settings do not validate.
+        sidecar, or its parquet file is missing (the message names it); or if the sidecar
+        is not UTF-8 JSON describing the table, or its settings do not validate.
     DataReferenceError
         If the manifest lists no run of that name (the message lists the runs), or the
         sidecar names an operation with no settings model.
@@ -180,7 +185,8 @@ def read_run(project: str | os.PathLike[str], name: str) -> Table:
         If the table's hash is not the one its sidecar and the manifest record; the
         message names the file and both hashes.
     FileFormatError
-        If the parquet file's columns are not those its sidecar lists.
+        If the parquet file was changed or damaged so that it is no parquet file pyarrow
+        can read, or its columns are not those its sidecar lists; the message names it.
 
     References
     ----------
@@ -218,8 +224,9 @@ def read_coordinates(project: str | os.PathLike[str], name: str) -> Coordinates:
         If the run holds another kind of result; the message names its kind. Also for
         every reason ``read_run`` raises it.
     TypeError
-        If a label was saved from an array other than a bool, float64 or text one, which
-        does not read back as the array it was; the message names the label.
+        If the sidecar records a label of a kind other than ``"boolean"``, ``"float64"``
+        or ``"text"``, which does not read back as the array it was and ``save_run``
+        never saves; the message names the label.
     DataReferenceError, DataIntegrityError, FileFormatError
         As ``read_run`` raises them.
 
@@ -281,6 +288,17 @@ def export_run(
     export(result, path, overwrite=overwrite)
 
 
+def _check_labels(coordinates: Coordinates) -> None:
+    """Refuse a label that would not read back as the numpy array it was saved from."""
+    for label, values in coordinates.labels.items():
+        kind = array_kind(label, values).kind
+        if kind not in _LABEL_KINDS:
+            msg = f"label {label!r} would be saved as {kind!r} values, which do not read back "
+            msg += "as the numpy array they were saved from; a saved label is a bool, float64 "
+            msg += "or text array"
+            raise TypeError(msg)
+
+
 def _settings_model(operation: str) -> type[FrozenModel]:
     """Return the settings model of an operation whose result a run can hold."""
     model = _OPERATION_SETTINGS.get(operation)
@@ -310,6 +328,9 @@ def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
     sidecar_path = root / run_file(run, kinds[0], ".json")
     sidecar = read_json(sidecar_path, RunSidecar, what=f"sidecar {os.fspath(sidecar_path)!r}")
     table_path = root / run_file(run, kinds[0], ".parquet")
+    if not table_path.is_file():
+        msg = f"the table {os.fspath(table_path)!r} of run {run!r} is missing"
+        raise ProjectFormatError(msg, hint=_CHANGED_HINT)
     frame = read_parquet(table_path, sidecar.columns)
     actual = frame_hash(frame)
     recorded = (

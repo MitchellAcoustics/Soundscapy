@@ -119,6 +119,17 @@ def test_a_key_absent_from_the_table_gives_nulls_and_a_note(isd_survey, caplog):
     assert "13 location keys" in message
 
 
+def test_a_text_column_holds_one_kind_of_null(isd_survey):
+    # TateModern's city is the user's own null; the 13 locations not in the table get the
+    # join's null. Parquet stores one null, so the column must hold one kind of null for
+    # a saved table to read back equal: None on pandas 2.2, NaN in pandas 3's str dtype.
+    table = pd.DataFrame({"LocationID": list(CITIES), "city": ["Venice", None]})
+    city = join_context(isd_survey, table, "location").frame["city"]
+    nulls = [value for value in city.tolist() if pd.isna(value)]
+    assert len(nulls) == N_SUBSET - N_SAN_MARCO
+    assert len({type(value) for value in nulls}) == 1
+
+
 def test_bool_and_int_columns_hold_na_for_an_unmatched_key_and_export(isd_survey, tmp_path):
     # Left to a numpy reindex, the unmatched rows would make "busy" an object column of
     # True, False and NaN, which a parquet export refuses, and "n_benches" float64.

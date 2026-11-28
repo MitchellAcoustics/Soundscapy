@@ -52,6 +52,7 @@ __all__ = [
     "DatetimeColumn",
     "PlainColumn",
     "TextTable",
+    "array_kind",
     "bool_mask",
     "column_text",
     "columns_float",
@@ -594,6 +595,7 @@ ColumnKind = Annotated[PlainColumn | CategoryColumn | DatetimeColumn, Field(disc
 
 _DTYPE_KINDS: Final = frozenset({"float64", "Int64", "boolean"})
 """The kinds whose name is also the pandas dtype a column of that kind is written in."""
+_DAMAGED_HINT: Final = "the file was changed or damaged after it was written; write it again"
 
 
 def _holds_text(series: pd.Series) -> bool:
@@ -704,6 +706,34 @@ def write_parquet(frame: pd.DataFrame, path: str | os.PathLike[str]) -> tuple[Co
     return columns
 
 
+def array_kind(name: str, values: NDArray[Any]) -> ColumnKind:
+    """Return the kind ``write_parquet`` saves a numpy array as, put in a frame by ``new_frame``.
+
+    For example a bool array is ``"boolean"``, a float array ``"float64"`` and an object
+    array of ``str`` ``"text"``, the three kinds that read back as the array they were
+    (see ``numpy_column``); an integer array is ``"Int64"`` and a datetime64 array
+    ``"datetime64"``.
+
+    Parameters
+    ----------
+    name : str
+        The column's name.
+    values : numpy.ndarray
+        The column's values.
+
+    Returns
+    -------
+    PlainColumn, CategoryColumn or DatetimeColumn
+        The kind ``write_parquet`` returns for the column.
+
+    Raises
+    ------
+    TypeError
+        If no saved column kind describes the array, as ``write_parquet`` raises it.
+    """
+    return _column_kind(name, new_frame({name: values})[name])
+
+
 def _restored(column: pa.ChunkedArray, kind: ColumnKind) -> ArrayLike:
     """Rebuild one column from its parquet values and its kind."""
     if isinstance(kind, CategoryColumn):
@@ -745,12 +775,20 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
     Raises
     ------
     FileFormatError
-        If the file's columns are not those of ``columns``, in that order.
+        If the file is not parquet pyarrow can read, as when it was changed or damaged
+        after it was written, or its columns are not those of ``columns``, in that order.
     """
+    import pyarrow as pa
     import pyarrow.parquet as pq
 
     with Path(path).open("rb") as source:  # a file object, as in write_parquet
-        table = pq.read_table(source)
+        try:
+            table = pq.read_table(source)
+        # pyarrow raises ArrowInvalid when it finds no parquet footer, and OSError when
+        # it cannot decode the footer it finds.
+        except (pa.ArrowInvalid, OSError) as err:
+            msg = f"{os.fspath(path)!r} is not a parquet file pyarrow can read: {err}"
+            raise FileFormatError(msg, hint=_DAMAGED_HINT) from err
     names = [column.name for column in columns]
     if table.column_names != names:
         msg = f"{os.fspath(path)!r} holds the columns {table.column_names}, not {names}"

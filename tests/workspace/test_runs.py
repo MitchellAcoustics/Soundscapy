@@ -22,6 +22,7 @@ from soundscapy._model import COL_ANGLE_SET, COL_FLAGS, COL_INCLUDED, COL_RESPON
 from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
+    FileFormatError,
     OutputFileExistsError,
     OutputFileLockedError,
     ProjectFormatError,
@@ -112,13 +113,25 @@ def test_a_float_label_reads_back_with_its_nan(root, isd_coords):
     assert back.labels["share"].dtype == np.float64
 
 
-def test_a_label_no_coordinates_label_kind_describes_is_refused_on_reading(root, isd_coords):
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param(np.arange, id="integer"),
+        pytest.param(
+            lambda n: np.full(n, np.datetime64("2020-06-01T08:00:00", "s")), id="datetime"
+        ),
+    ],
+)
+def test_a_label_that_would_not_read_back_is_refused_on_saving(root, isd_coords, values):
+    # An integer label is saved as Int64 and a datetime one as datetime64, neither of which
+    # reads back as the numpy array it was, so read_coordinates could not rebuild the run.
     visits = dataclasses.replace(
-        isd_coords, labels={**isd_coords.labels, "visits": np.arange(isd_coords.n())}
+        isd_coords, labels={**isd_coords.labels, "visits": values(isd_coords.n())}
     )
-    save_run(root, "visits", visits)
-    with pytest.raises(TypeError, match=re.escape("'visits'")):
-        read_coordinates(root, "visits")
+    before = _snapshot(root)
+    with pytest.raises(TypeError, match=re.escape("label 'visits'")):
+        save_run(root, "visits", visits)
+    assert _snapshot(root) == before
 
 
 # --- read_run -----------------------------------------------------------------------------------
@@ -298,6 +311,36 @@ def test_a_run_without_its_sidecar_is_refused(root, isd_survey):
     (folder / "status.json").unlink()
     with pytest.raises(ProjectFormatError, match=re.escape(repr(str(folder)))):
         read_run(root, "isd-status")
+
+
+def _readers(tmp_path):
+    """Every reader of a saved run, each called with the project and the run's name."""
+    return (
+        read_run,
+        read_coordinates,
+        lambda project, name: export_run(project, name, tmp_path / "run.csv"),
+    )
+
+
+def test_a_run_without_its_table_is_refused_naming_it(root, isd_coords, tmp_path):
+    save_run(root, "isd-project", isd_coords)
+    path = root / "runs" / "isd-project" / "coordinates.parquet"
+    path.unlink()
+    for read in _readers(tmp_path):
+        with pytest.raises(ProjectFormatError, match=re.escape(repr(str(path)))):
+            read(root, "isd-project")
+
+
+def test_a_damaged_table_is_refused_naming_it(root, isd_coords, tmp_path):
+    save_run(root, "isd-project", isd_coords)
+    path = root / "runs" / "isd-project" / "coordinates.parquet"
+    # One byte after the closing b"PAR1" is enough for pyarrow to find no parquet footer.
+    with path.open("ab") as file:
+        file.write(b"\x00")
+    for read in _readers(tmp_path):
+        with pytest.raises(FileFormatError, match=re.escape(repr(str(path)))) as err:
+            read(root, "isd-project")
+        assert "changed or damaged" in err.value.hint
 
 
 def test_a_result_whose_operation_has_no_settings_model_is_not_saved(root):

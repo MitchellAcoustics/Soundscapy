@@ -87,7 +87,8 @@ def join_context(
     those columns. The table's numpy boolean and integer columns come out as pandas'
     nullable ``"boolean"`` and ``"Int64"`` dtypes whether or not any response is
     unmatched, so a null is ``pd.NA``, integers stay exact and the result can be saved to
-    parquet; every other column keeps its dtype, with NaN in a float64 column. Notes on
+    parquet; every other column keeps its dtype, with NaN in a float64 column and
+    ``None`` for every null of an object column (text on pandas 2.2). Notes on
     the result count the keys not in the table with their rows, and apart from them the
     rows with a blank key. One INFO line on the ``soundscapy`` logger gives the level and
     the matched and unmatched counts.
@@ -153,6 +154,7 @@ def join_context(
     rows = _table_rows(frame, key_column, keys, role, row_names)
     # -1 is not a label of the table's fresh RangeIndex, so reindexing gives a null row.
     others = _nullable_dtypes(frame.drop(columns=key_column)).reset_index(drop=True).reindex(rows)
+    others = _one_null(others)
     joined = new_frame({RESPONSE_ID: response_ids, key_column: keys})
     joined = joined.join(others.reset_index(drop=True))
     notes, summary = _unmatched(keys, rows, role)
@@ -245,6 +247,20 @@ def _nullable_dtypes(frame: pd.DataFrame) -> pd.DataFrame:
         if isinstance(dtype, np.dtype) and dtype.kind in "biu"
     }
     return frame.astype(nullable)
+
+
+def _one_null(frame: pd.DataFrame) -> pd.DataFrame:
+    """Return ``frame`` with every null of an object column as ``None``.
+
+    On pandas 2.2 a text column is of object dtype, and reindexing gives an unmatched row
+    NaN beside any ``None`` of the user's own. Parquet stores one null, read back as
+    ``None``, so the joined table holds that one null too and a saved run equals it.
+    """
+    out = frame.copy()
+    for name, dtype in frame.dtypes.items():
+        if isinstance(dtype, np.dtype) and dtype.kind == "O":
+            out[name] = frame[name].where(frame[name].notna(), None)
+    return out
 
 
 def _table_rows(

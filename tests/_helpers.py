@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, get_args
 
 import numpy as np
+import pandas as pd
 import pytest
 from hypothesis import strategies as st
 
@@ -167,19 +168,10 @@ def assert_table_equal(actual: Table, expected: Table) -> None:
     """Assert two ``Table`` objects hold the same frame, dtypes included, and records.
 
     The frames must have the same columns in order, each of the same dtype, the same
-    index, and equal values with a null wherever ``expected`` has one; the names, the
-    settings (of the same model), the provenance and the notes must be equal.
-
-    Nulls compare as nulls whichever object stands for them. On pandas 2.2 an object text
-    column can hold both ``None`` and NaN (``join_context`` gives an unmatched row NaN
-    beside a user's ``None``), and parquet stores one null, read back as ``None``:
-    ``DataFrame.equals`` counts both as the null they are, where ``assert_frame_equal``
-    warns that a later pandas will not. Text restores as pandas 3's ``str`` dtype, whose
-    one null is NaN, so that later pandas never meets the mix.
+    index, and exactly equal values with a null wherever ``expected`` has one; the
+    names, the settings (of the same model), the provenance and the notes must be equal.
     """
-    assert list(actual.frame.columns) == list(expected.frame.columns)
-    assert actual.frame.dtypes.to_dict() == expected.frame.dtypes.to_dict()
-    assert actual.frame.equals(expected.frame)
+    pd.testing.assert_frame_equal(actual.frame, expected.frame, check_exact=True)
     assert actual.name == expected.name
     assert type(actual.settings) is type(expected.settings)
     assert actual.settings == expected.settings
