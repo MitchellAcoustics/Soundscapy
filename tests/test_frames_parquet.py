@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import re
 
 import numpy as np
@@ -161,6 +162,24 @@ def test_numpy_integers_and_booleans_read_back_as_nullable_kinds(tmp_path):
     )
     assert_frame_equal(back, expected, check_dtype=True)
     assert frame_hash(back) == frame_hash(frame)
+
+
+def test_pyarrow_backed_text_reads_back_as_text(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    frame = pd.DataFrame({"t": pd.Series(["a", None], dtype=pd.ArrowDtype(pa.string()))})
+    columns, back = _round_trip(frame, tmp_path)
+    assert columns == (PlainColumn(name="t", kind="text"),)
+    assert back["t"].tolist()[0] == "a"
+    assert back["t"].isna().tolist() == [False, True]
+    assert frame_hash(back) == frame_hash(frame)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="':' cannot appear in a Windows file name")
+def test_a_relative_path_with_a_colon_is_a_file_not_a_uri(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    columns = write_parquet(pd.DataFrame({"a": [1.0]}), "run:1.parquet")
+    assert (tmp_path / "run:1.parquet").is_file()
+    assert read_parquet("run:1.parquet", columns)["a"].tolist() == [1.0]
 
 
 # A fixed offset whose name is no time zone pandas can look up again.

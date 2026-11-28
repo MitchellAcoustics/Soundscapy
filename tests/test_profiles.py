@@ -350,6 +350,16 @@ def test_project_section_beats_the_profile_section():
     assert _projection(project=project).settings.angles.default == "equal"
 
 
+@pytest.mark.parametrize("with_file", [False, True], ids=["alone", "beside-a-settings-file"])
+def test_a_bad_project_value_is_reported_against_the_project_settings_file(tmp_path, with_file):
+    project = ("sal-2026@1", {"projection": {"formulation": "bogus"}})
+    settings = write_text(tmp_path, 'extends = "sal-2026"\n') if with_file else _UNSET
+    with pytest.raises(SettingsError, match=re.escape("the project's settings.toml")) as info:
+        _projection(project=project, settings=settings)
+    assert "formulation" in str(info.value)
+    assert "with settings file" not in str(info.value)
+
+
 def test_project_extends_is_the_base_when_nothing_else_names_one():
     resolved = _projection(project=("iso-12913-3-2024@1", {}))
     assert resolved.profile == _ref("iso-12913-3-2024")

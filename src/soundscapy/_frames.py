@@ -26,7 +26,7 @@ from pandas.api.types import (
     is_bool_dtype,
     is_float_dtype,
     is_integer_dtype,
-    is_object_dtype,
+    is_string_dtype,
 )
 from pydantic import Field, StrictBool, StrictStr
 
@@ -609,7 +609,8 @@ def _plain_kind(series: pd.Series) -> PlainKind | None:
         return "Int64"
     if is_float_dtype(dtype):
         return "float64"
-    if isinstance(dtype, pd.StringDtype) or (is_object_dtype(dtype) and _holds_text(series)):
+    # Object columns of str, both StringDtype storages and pyarrow-backed strings.
+    if is_string_dtype(dtype) and _holds_text(series):
         return "text"
     return None
 
@@ -650,8 +651,8 @@ def _column_kind(name: object, series: pd.Series) -> ColumnKind:
             return PlainColumn(name=name, kind=kind)
     msg = (
         f"column {name!r} holds {dtype} values, which no saved column kind describes; "
-        "a saved column holds numbers, booleans, text, text categories or datetimes in a "
-        "named time zone"
+        "a saved column holds numbers, booleans, text, text categories or datetimes, "
+        "naive or in a time zone pandas can look up by name"
     )
     raise TypeError(msg)
 
@@ -694,7 +695,11 @@ def write_parquet(frame: pd.DataFrame, path: str | os.PathLike[str]) -> tuple[Co
     written = frame.astype(
         {column.name: column.kind for column in columns if column.kind in _DTYPE_KINDS}
     )
-    pq.write_table(pa.Table.from_pandas(written, preserve_index=False), os.fspath(path))
+    table = pa.Table.from_pandas(written, preserve_index=False)
+    # A file object, not a path string: pyarrow reads "a:b.parquet" as a URI, and the
+    # handle is closed before returning, which a later replace on Windows needs.
+    with Path(path).open("wb") as sink:
+        pq.write_table(table, sink)
     return columns
 
 
@@ -743,7 +748,8 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
     """
     import pyarrow.parquet as pq
 
-    table = pq.read_table(os.fspath(path))
+    with Path(path).open("rb") as source:  # a file object, as in write_parquet
+        table = pq.read_table(source)
     names = [column.name for column in columns]
     if table.column_names != names:
         msg = f"{os.fspath(path)!r} holds the columns {table.column_names}, not {names}"

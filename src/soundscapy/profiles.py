@@ -475,10 +475,16 @@ def resolve_settings(
     header, sections, digest = _load_profile(*_parse_ref(label))
     ref = ProfileRef(id=header.id, version=header.version, hash=digest)
 
-    layers: list[Mapping[str, Any]] = [
-        {} if project is None else project[1].get(section, {}),
-        file_sections.get(section, {}),
-    ]
+    project_section = {} if project is None else project[1].get(section, {})
+    if project_section:
+        # Checked on its own first, so a bad value the user wrote in settings.toml is
+        # reported against that file, not against a settings= file or a keyword.
+        merge_settings(
+            model,
+            [sections.get(section, {}), project_section],
+            context=f"{section} settings in the project's settings.toml",
+        )
+    layers: list[Mapping[str, Any]] = [project_section, file_sections.get(section, {})]
     if settings is not _UNSET and extends is None:
         layers.append(settings_layer(settings, model=model, name="settings"))
     layers.append({key: value for key, value in keywords.items() if value is not _UNSET})
