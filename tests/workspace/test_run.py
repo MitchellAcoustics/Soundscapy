@@ -12,6 +12,7 @@ import pytest
 from soundscapy._model import COL_ANGLE_SET, COL_INCLUDED
 from soundscapy.datasets import isd
 from soundscapy.errors import (
+    DataIntegrityError,
     DataReferenceError,
     ProjectFormatError,
     RunExistsError,
@@ -68,6 +69,12 @@ def _add_tiers_under_the_synthetic_set(root: Path) -> None:
     register_angle_set(root, SYNTHETIC_FILE)
     add_dataset(root, "tiers", TIERS_CSV, SYNTHETIC_TIERS / "mapping.toml")
     save_settings(root / "settings.toml", extends="sal-2026", overrides=SYNTHETIC_OVERRIDES)
+
+
+def _edit_the_isd_raw_file(root: Path) -> None:
+    """Change the isd dataset's raw file, so that opening the dataset raises DataIntegrityError."""
+    with (root / "datasets" / "isd" / "raw" / SUBSET_CSV.name).open("ab") as handle:
+        handle.write(b"\n")
 
 
 def _angle_set_refs(coords) -> list:
@@ -195,9 +202,69 @@ def test_a_run_name_is_refused_before_the_dataset_is_opened(root, keywords, erro
     with medium_warning():
         run(root, "project", "isd")
     # Opening the dataset would now raise DataIntegrityError, so the refusal comes first.
-    with (root / "datasets" / "isd" / "raw" / SUBSET_CSV.name).open("ab") as handle:
-        handle.write(b"\n")
+    _edit_the_isd_raw_file(root)
     before = project_files(root)
     with pytest.raises(error, match=re.escape(named)):
         run(root, "project", "isd", **keywords)
+    assert project_files(root) == before
+
+
+def test_a_default_run_name_over_the_name_rules_length_asks_for_a_name(root):
+    # add_dataset takes a dataset name of up to 57 characters, so that "<name>-status" keeps
+    # to the 64 of every name; "<name>-project" is one character longer, 65.
+    dataset = "a" * 57
+    add_dataset(root, dataset, SUBSET_CSV, ISD_MAPPING)
+    before = project_files(root)
+    with pytest.raises(ProjectFormatError, match=re.escape("'<dataset>-<operation>'")) as err:
+        run(root, "project", dataset)
+    assert "would be 65 characters, over the 64 of every name" in str(err.value)
+    assert err.value.hint == "pass name= to choose the run's name"
+    assert project_files(root) == before
+    with medium_warning():
+        run(root, "project", dataset, name="long-project")
+    assert sorted(read_project(root)[1].runs) == [f"{dataset}-status", "long-project"]
+
+
+@pytest.mark.parametrize(
+    ("keyword", "value"),
+    [
+        pytest.param("angle", "equal", id="typo-of-angles"),
+        pytest.param("on_scale_violation", "exclude", id="read-survey-keyword"),
+    ],
+)
+def test_a_keyword_the_operation_does_not_take_is_refused_before_the_dataset_is_opened(
+    root, keyword, value
+):
+    _add_isd(root)
+    # Opening the dataset would now raise DataIntegrityError, so the refusal comes first.
+    _edit_the_isd_raw_file(root)
+    before = project_files(root)
+    expected = f"run's operation 'project' takes no keyword {keyword!r}"
+    with pytest.raises(TypeError, match=re.escape(expected)) as err:
+        run(root, "project", "isd", **{keyword: value})
+    # The message lists the keywords it takes: those of project().
+    for taken in (
+        "formulation",
+        "angles",
+        "on_uncovered",
+        "on_low_confidence",
+        "angle_sets",
+        "settings",
+        "carry",
+        "profile",
+    ):
+        assert repr(taken) in str(err.value)
+    assert project_files(root) == before
+
+
+def test_an_edited_registered_set_named_in_settings_toml_stops_run_not_open_dataset(root):
+    _add_tiers_under_the_synthetic_set(root)
+    stored = root / "angle_sets" / "synthetic-tiers" / "1.toml"
+    with stored.open("ab") as handle:
+        handle.write(b"# edited\n")
+    # The set is checked when the projection looks it up, not when the dataset is opened.
+    open_dataset(root, "tiers")
+    before = project_files(root)
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(stored)))):
+        run(root, "project", "tiers")
     assert project_files(root) == before

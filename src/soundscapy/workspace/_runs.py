@@ -34,7 +34,13 @@ from soundscapy.survey.context import ContextJoinSettings
 from soundscapy.survey.read import ImportSettings
 from soundscapy.tables import Table
 from soundscapy.workspace._io import export, write_csv, write_table
-from soundscapy.workspace._layout import check_name, existing_name, run_dir, run_file
+from soundscapy.workspace._layout import (
+    MAX_NAME_LENGTH,
+    check_name,
+    existing_name,
+    run_dir,
+    run_file,
+)
 from soundscapy.workspace._records import (
     ResultKind,
     RunEntry,
@@ -468,13 +474,21 @@ def run(
         holds no dataset of that name (the message lists the datasets). Also as
         ``project()`` raises it.
     ProjectFormatError
-        If ``project`` is not a project, or the run's name breaks the name rule. Also as
-        ``open_dataset`` raises it.
+        If ``project`` is not a project, or the run's name breaks the name rule; with
+        ``name`` unset, also if ``"<dataset>-<operation>"`` is longer than the rule's 64
+        characters. Also as ``open_dataset`` raises it.
     RunExistsError
         If the project holds a run of that name and ``overwrite`` is false.
     TypeError
-        If a keyword is not one of the operation's, or as ``project()`` raises it.
-    DataIntegrityError, ProjectEntryExistsError, ScaleViolationError, CodingError
+        If a keyword is not one of the operation's (the message lists them), or as
+        ``project()`` raises it.
+    DataIntegrityError
+        As ``open_dataset`` raises it, or if a registered angle set the projection uses no
+        longer has its registered bytes.
+    ProjectEntryExistsError
+        As ``open_dataset`` raises it, or if a registered angle set the projection uses has
+        a label the installed soundscapy now ships.
+    ScaleViolationError, CodingError
         As ``open_dataset`` raises them.
     DuplicateResponseIdError, MissingResponseIdError
         As ``open_dataset`` raises them.
@@ -492,8 +506,8 @@ def run(
 
     Notes
     -----
-    The operation, the dataset, the run's name and ``overwrite`` are checked before the
-    dataset is opened, and nothing is written unless the result is saved.
+    The operation, its keywords, the dataset, the run's name and ``overwrite`` are checked
+    before the dataset is opened, and nothing is written unless the result is saved.
 
     References
     ----------
@@ -508,6 +522,12 @@ def run(
         known = ", ".join(repr(known) for known in sorted(_OPERATIONS))
         msg = f"run has no operation {operation!r}; it runs {known}"
         raise DataReferenceError(msg)
+    taken = sorted({*driven.settings_keywords, *driven.keywords})
+    unknown = sorted(kwargs.keys() - set(taken))
+    if unknown:
+        msg = f"run's operation {operation!r} takes no keyword {', '.join(map(repr, unknown))}; "
+        msg += f"it takes {', '.join(map(repr, taken))}"
+        raise TypeError(msg)
     # _project saves each dataset's status through this module, so it is imported on use.
     from soundscapy.workspace._project import _dataset, open_dataset  # noqa: PLC0415
 
@@ -515,6 +535,12 @@ def run(
     manifest = read_project(root)[1]
     stored = _dataset(root, manifest, dataset)
     wanted = f"{stored}-{operation}" if name is _UNSET else name
+    # Checked before the name rule, so that a default too long is refused as the default,
+    # a name the user never chose, with the remedy.
+    if name is _UNSET and len(wanted) > MAX_NAME_LENGTH:
+        msg = f"the default run name '<dataset>-<operation>', {wanted!r}, would be "
+        msg += f"{len(wanted)} characters, over the {MAX_NAME_LENGTH} of every name"
+        raise ProjectFormatError(msg, hint="pass name= to choose the run's name")
     saved_as = _run_name(manifest, wanted, overwrite=overwrite)
     survey = open_dataset(root, stored)
     # Applied as the public function applies the context the opened survey carries.
