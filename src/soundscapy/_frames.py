@@ -1,10 +1,12 @@
-"""The frame boundary: the only module that touches pandas.
+"""The frame boundary: the only module that touches pandas and pyarrow.
 
 pandas is the only frame library soundscapy accepts or returns (plan §4.10). A user's frame
 enters through ``require_frame()``, which refuses anything else; columns leave as read-only
 numpy arrays through ``columns_float()`` and ``column_text()``, and frames are built by
 ``with_columns()`` and ``new_frame()``. The column rules here decide what counts as a number,
-a boolean or text, and so decide ``frame_hash``.
+a boolean or text, and so decide ``frame_hash``. ``write_parquet()`` and ``read_parquet()``
+save a frame with each column's kind and restore the kinds in the reader's own pandas; pyarrow
+is imported only inside them.
 """
 
 from __future__ import annotations
@@ -16,12 +18,19 @@ import struct
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_bool_dtype, is_float_dtype, is_integer_dtype
+from pandas.api.types import (
+    is_bool_dtype,
+    is_float_dtype,
+    is_integer_dtype,
+    is_object_dtype,
+)
+from pydantic import Field, StrictBool, StrictStr
 
+from soundscapy._model import FrozenModel
 from soundscapy.errors import (
     CodingError,
     ColumnCollisionError,
@@ -34,9 +43,14 @@ from soundscapy.provenance import canonical_json, hash_bytes
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
 
+    import pyarrow as pa
     from numpy.typing import ArrayLike, DTypeLike, NDArray
 
 __all__ = [
+    "CategoryColumn",
+    "ColumnKind",
+    "DatetimeColumn",
+    "PlainColumn",
     "TextTable",
     "bool_mask",
     "column_text",
@@ -44,11 +58,13 @@ __all__ = [
     "float_column",
     "frame_hash",
     "new_frame",
+    "read_parquet",
     "read_text_table",
     "readonly_copy",
     "require_frame",
     "take_rows",
     "with_columns",
+    "write_parquet",
 ]
 
 _CONVERT_MESSAGE: Final = "only pandas DataFrames are accepted; convert with .to_pandas() first"
@@ -497,6 +513,245 @@ def read_text_table(path: str | os.PathLike[str], *, encoding: str, delimiter: s
 
 def _is_blank(record: Sequence[str]) -> bool:
     return all(not cell.strip() for cell in record)
+
+
+# --- Parquet with column kinds ------------------------------------------------------------------
+# A parquet file does not bring text and datetime dtypes back the same way on pandas 2.2 and
+# pandas 3, so each saved column records its kind, and the reader rebuilds the column from the
+# kind in its own pandas. A kind names one dtype per sort of value; ``str(dtype)`` would not do,
+# because it differs between pandas versions.
+
+PlainKind = Literal["float64", "Int64", "boolean", "text"]
+"""The kinds of ``PlainColumn``."""
+
+
+class PlainColumn(FrozenModel):
+    """A saved column whose kind alone says how to read it back.
+
+    Attributes
+    ----------
+    name : str
+        The column's name.
+    kind : {"float64", "Int64", "boolean", "text"}
+        ``"float64"``: any float column, read back as numpy ``float64`` with NaN for a null.
+        ``"Int64"``: any integer column, numpy or nullable, read back as pandas ``Int64``.
+        ``"boolean"``: a numpy or nullable boolean column, read back as pandas ``boolean``.
+        ``"text"``: a column of ``str`` values, of object or a pandas string dtype, read back
+        in the reader's pandas' own text dtype (object on pandas 2.2, ``str`` on pandas 3),
+        nulls kept as nulls.
+    """
+
+    name: StrictStr
+    kind: PlainKind
+
+
+class CategoryColumn(FrozenModel):
+    """A saved categorical column of text categories.
+
+    Attributes
+    ----------
+    name : str
+        The column's name.
+    kind : {"category"}
+        The tag of this kind.
+    categories : tuple of str
+        Every category, in order, including any no row uses.
+    ordered : bool
+        Whether the categories are ordered.
+    """
+
+    name: StrictStr
+    kind: Literal["category"]
+    categories: tuple[StrictStr, ...]
+    ordered: StrictBool
+
+
+class DatetimeColumn(FrozenModel):
+    """A saved datetime column.
+
+    Attributes
+    ----------
+    name : str
+        The column's name.
+    kind : {"datetime64"}
+        The tag of this kind.
+    unit : {"s", "ms", "us", "ns"}
+        The resolution of the column's dtype.
+    zone : str
+        The time zone, for example ``"Europe/London"`` or ``"UTC"``; ``""`` for a column
+        without one.
+    """
+
+    name: StrictStr
+    kind: Literal["datetime64"]
+    unit: Literal["s", "ms", "us", "ns"]
+    zone: StrictStr
+
+
+ColumnKind = Annotated[PlainColumn | CategoryColumn | DatetimeColumn, Field(discriminator="kind")]
+"""A saved column's name and kind, told apart by ``kind`` when read from a file."""
+
+_DTYPE_KINDS: Final = frozenset({"float64", "Int64", "boolean"})
+"""The kinds whose name is also the pandas dtype a column of that kind is written in."""
+
+
+def _holds_text(series: pd.Series) -> bool:
+    """Whether every non-null value of a column is a ``str``."""
+    return all(isinstance(value, str) for value in series.dropna().to_list())
+
+
+def _plain_kind(series: pd.Series) -> PlainKind | None:
+    """Return the plain kind of a column, or ``None`` if it has none."""
+    dtype = series.dtype
+    if is_bool_dtype(dtype):
+        return "boolean"
+    if is_integer_dtype(dtype):
+        return "Int64"
+    if is_float_dtype(dtype):
+        return "float64"
+    if isinstance(dtype, pd.StringDtype) or (is_object_dtype(dtype) and _holds_text(series)):
+        return "text"
+    return None
+
+
+def _zone_reads_back(dtype: pd.DatetimeTZDtype) -> bool:
+    """Whether the text of a dtype's time zone names that zone again in this pandas."""
+    try:
+        return pd.DatetimeTZDtype(unit=dtype.unit, tz=str(dtype.tz)) == dtype
+    except (KeyError, ValueError):  # pytz and zoneinfo's errors for a zone they do not know
+        return False
+
+
+def _column_kind(name: object, series: pd.Series) -> ColumnKind:
+    """Return the kind of one column, or raise ``TypeError`` if no kind describes it."""
+    if not isinstance(name, str):
+        msg = f"column name {name!r} is not text; a saved table's column names must be text"
+        raise TypeError(msg)
+    dtype = series.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        categories = dtype.categories.to_list()
+        if all(isinstance(category, str) for category in categories):
+            return CategoryColumn(
+                name=name,
+                kind="category",
+                categories=tuple(categories),
+                ordered=bool(dtype.ordered),
+            )
+    elif isinstance(dtype, pd.DatetimeTZDtype):
+        if _zone_reads_back(dtype):
+            return DatetimeColumn(
+                name=name, kind="datetime64", unit=series.dt.unit, zone=str(dtype.tz)
+            )
+    elif isinstance(dtype, np.dtype) and dtype.kind == "M":  # numpy datetime64, no zone
+        return DatetimeColumn(name=name, kind="datetime64", unit=series.dt.unit, zone="")
+    else:
+        kind = _plain_kind(series)
+        if kind is not None:
+            return PlainColumn(name=name, kind=kind)
+    msg = (
+        f"column {name!r} holds {dtype} values, which no saved column kind describes; "
+        "a saved column holds numbers, booleans, text, text categories or datetimes in a "
+        "named time zone"
+    )
+    raise TypeError(msg)
+
+
+def write_parquet(frame: pd.DataFrame, path: str | os.PathLike[str]) -> tuple[ColumnKind, ...]:
+    """Write a frame to a parquet file and return each column's kind.
+
+    Every column's kind is decided before anything is written. Numeric and boolean columns
+    are written in the dtype their kind reads back as, so a numpy integer column comes back
+    as ``Int64`` and a numpy boolean column as ``boolean``; ``frame_hash`` does not change.
+    The index is not written: the frame read back has a ``RangeIndex``.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        The frame to write; it is not changed.
+    path : str or os.PathLike
+        The file to write; an existing file is replaced.
+
+    Returns
+    -------
+    tuple of PlainColumn, CategoryColumn or DatetimeColumn
+        One kind per column, in column order; ``read_parquet`` needs them.
+
+    Raises
+    ------
+    TypeError
+        If ``frame`` is not a pandas ``DataFrame``, a column name is not text, or a column
+        is of a dtype no kind describes: for example timedelta, period, an object column
+        holding anything but ``str``, categories that are not text, or a time zone whose
+        name pandas cannot look up again.
+    ColumnCollisionError
+        If two columns share a name.
+    """
+    frame = require_frame(frame)
+    columns = tuple(_column_kind(name, frame[name]) for name in frame.columns)
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    written = frame.astype(
+        {column.name: column.kind for column in columns if column.kind in _DTYPE_KINDS}
+    )
+    pq.write_table(pa.Table.from_pandas(written, preserve_index=False), os.fspath(path))
+    return columns
+
+
+def _restored(column: pa.ChunkedArray, kind: ColumnKind) -> ArrayLike:
+    """Rebuild one column from its parquet values and its kind."""
+    if isinstance(kind, CategoryColumn):
+        return pd.Categorical(
+            column.to_pylist(), categories=list(kind.categories), ordered=kind.ordered
+        )
+    if isinstance(kind, DatetimeColumn):
+        dtype = (
+            pd.DatetimeTZDtype(unit=kind.unit, tz=kind.zone)
+            if kind.zone
+            else np.dtype(f"datetime64[{kind.unit}]")
+        )
+        return column.to_pandas().astype(dtype)
+    if kind.kind == "float64":
+        return np.array(column.to_numpy(), dtype=np.float64)
+    if kind.kind == "text":
+        # The dtype this pandas gives a list of str: object on 2.2, str on 3. Built from
+        # Python values, so a null stays a null on 2.2 too, where astype(str) gives "None".
+        return pd.Series(column.to_pylist(), dtype=pd.Series([""]).dtype)
+    return pd.array(column.to_pylist(), dtype=kind.kind)
+
+
+def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) -> pd.DataFrame:
+    """Read a parquet file written by ``write_parquet``, restoring each column's kind.
+
+    Parameters
+    ----------
+    path : str or os.PathLike
+        The file to read.
+    columns : sequence of PlainColumn, CategoryColumn or DatetimeColumn
+        The kinds ``write_parquet`` returned for the file, in column order.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A new frame with a ``RangeIndex``, each column in the dtype its kind names in the
+        installed pandas.
+
+    Raises
+    ------
+    FileFormatError
+        If the file's columns are not those of ``columns``, in that order.
+    """
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(os.fspath(path))
+    names = [column.name for column in columns]
+    if table.column_names != names:
+        msg = f"{os.fspath(path)!r} holds the columns {table.column_names}, not {names}"
+        raise FileFormatError(msg)
+    return pd.DataFrame(
+        {column.name: _restored(table.column(column.name), column) for column in columns},
+        index=pd.RangeIndex(table.num_rows),
+    )
 
 
 def _hash_chunks(frame: pd.DataFrame) -> Iterator[bytes]:

@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 
 import soundscapy
 from soundscapy import _data
+from soundscapy._frames import CategoryColumn, DatetimeColumn, PlainColumn
 from soundscapy._model import Citation, FrozenModel, from_toml, to_toml
 from soundscapy.distribution.coordinates import OriginSegment
 from soundscapy.instrument import Scale, circumplex
@@ -186,6 +187,9 @@ MODELS: list[FrozenModel] = [
         angle_sets=("equal",),
         settings_hash="h1-sha256:" + "c" * 64,
     ),
+    PlainColumn(name="Ünïcode column", kind="Int64"),
+    CategoryColumn(name="level", kind="category", categories=("low", "mid", "high"), ordered=True),
+    DatetimeColumn(name="start", kind="datetime64", unit="ms", zone="Europe/London"),
 ]
 
 
