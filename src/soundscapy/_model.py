@@ -265,9 +265,10 @@ def validate(
     ------
     SoundscapyError
         ``error``, if validation fails; the message keeps pydantic's field paths.
-    DataIntegrityError, DataReferenceError, MappingError
+    DataIntegrityError, DataReferenceError, MappingError, ProjectFormatError
         Unchanged, when a validator raised one (for example while loading the
-        instrument a mapping names); pydantic would otherwise wrap it.
+        instrument a mapping names, whose registered file may have changed or be
+        missing); pydantic would otherwise wrap it.
     """
     try:
         return cls.model_validate(data, context=validation_context)

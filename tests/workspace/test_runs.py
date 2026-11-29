@@ -338,6 +338,7 @@ def test_an_edited_sidecar_is_refused_naming_both_hashes(root, isd_survey):
         read_run(root, "isd-status")
     assert read_project(root).runs["isd-status"].sidecar_hash in str(err.value)
     assert hash_file(path) in str(err.value)
+    assert "save the result again" in err.value.hint
 
 
 def test_a_sidecar_whose_frame_hash_was_rewritten_is_refused(root, isd_survey):

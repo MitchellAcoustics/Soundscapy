@@ -51,7 +51,12 @@ def test_git_keeps_the_line_ends_of_the_hash_checked_folders(tmp_path):
     root = init_project(tmp_path / "study")
     lines = (root / ".gitattributes").read_text(encoding="utf-8").splitlines()
     rules = [line for line in lines if line and not line.startswith("#")]
-    assert rules == ["datasets/** -text", "angle_sets/** -text", "circumplexes/** -text"]
+    assert rules == [
+        "datasets/** -text",
+        "angle_sets/** -text",
+        "circumplexes/** -text",
+        "runs/** -text",
+    ]
 
 
 @pytest.mark.usefixtures("windows_newlines")

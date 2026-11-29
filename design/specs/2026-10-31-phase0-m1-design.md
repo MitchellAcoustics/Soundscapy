@@ -2307,7 +2307,7 @@ explicit name fails). Tests use
   soundscapy-project.toml        # format = 1, created_utc, soundscapy_version
   settings.toml                  # extends = "sal-2026@1", plus overrides
   manifest.json                  # revision; datasets, runs (table and sidecar hashes), angle sets, circumplexes: names, hashes, versions
-  .gitattributes                 # "-text" on datasets/, angle_sets/, circumplexes/: git keeps their bytes
+  .gitattributes                 # "-text" on datasets/, angle_sets/, circumplexes/, runs/: git keeps their bytes
   .staging/<random>/             # only while a change is written, or after one was interrupted
   angle_sets/<name>/<version>.toml
   circumplexes/<name>/<version>.toml
@@ -2406,10 +2406,12 @@ differs, this wins.
   overwrite whose old files cannot be moved aside raises `OutputFileLockedError` and keeps the
   old run. `read_run(project, name) -> Table` validates the sidecar's settings into the model of
   the operation that made the result (`read_survey`: `ImportSettings`; `project`:
-  `ProjectionSettings`; `join_context`: `ContextJoinSettings`); a table whose hash differs from
-  the one its sidecar or the manifest records raises `DataIntegrityError`, and an unknown run
-  raises `DataReferenceError` listing the runs. `read_coordinates` on a run of another kind
-  raises `ProjectFormatError` naming its kind.
+  `ProjectionSettings`; `join_context`: `ContextJoinSettings`); a sidecar whose bytes do not
+  have the hash the manifest records, or a table whose hash differs from the one its sidecar or
+  the manifest records, raises `DataIntegrityError` naming the file and both hashes, and an
+  unknown run raises `DataReferenceError` listing the runs. `read_coordinates` on a run of
+  another kind raises `ProjectFormatError` naming its kind. Amended at S4 code review (applied
+  2026-11-29): the sidecar is checked against the manifest too, and `runs/` is `-text`.
 - `export_run(project, run, path, *, overwrite=False)` reads the run, hash-checked, and writes
   it as `export` does (§6.16).
 
@@ -2456,9 +2458,9 @@ missing or replaced during a change, or a change committed or put back while the
 change.
 
 **Frozen and editable files.** Frozen, and hash-checked whenever they are used, with
-`DataIntegrityError` naming the file and both hashes: raw files, context tables and registered
-files (the `h1` hash of their bytes, recorded in the manifest and, for a dataset's files, in
-its `dataset.toml`) and run tables
+`DataIntegrityError` naming the file and both hashes: raw files, context tables, registered
+files and run sidecars (the `h1` hash of their bytes, recorded in the manifest and, for a
+dataset's files, in its `dataset.toml`) and run tables
 (the frame hash, recorded in the sidecar and the manifest). Editable, read as they stand on the
 next open or run, with each edit recorded through the result's `profile`, `overrides` and
 `mapping_hash`: `settings.toml` and `mapping.toml`. `dataset.toml` is written only by the

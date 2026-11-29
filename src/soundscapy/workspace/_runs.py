@@ -119,8 +119,8 @@ def save_run(
     columns; the CSV is the file ``export`` writes. The manifest then lists the run with
     the hashes of its table and its sidecar. A ``Table``'s ``extra`` tables are not saved.
 
-    The run is written in one change to the project: if anything fails, the project is
-    left as it was, an old run of the name included.
+    The run is written in one change to the project: if anything fails, the project holds
+    and lists what it did before, an old run of the name included.
 
     Parameters
     ----------
@@ -494,7 +494,10 @@ def _saved(root: Path, run: str, listed: RunEntry) -> tuple[RunSidecar, pd.DataF
         msg += f"sidecars; a run's folder holds exactly one of {names}"
         raise ProjectFormatError(msg)
     sidecar_path = root / run_file(run, kinds[0], ".json")
-    data = read_checked(sidecar_path, listed.sidecar_hash, what="sidecar")
+    try:
+        data = read_checked(sidecar_path, listed.sidecar_hash, what="sidecar")
+    except DataIntegrityError as err:
+        raise DataIntegrityError(str(err), hint=_CHANGED_HINT) from err
     sidecar = parse_json(data, RunSidecar, what=f"sidecar {os.fspath(sidecar_path)!r}")
     table_path = root / run_file(run, kinds[0], ".parquet")
     try:

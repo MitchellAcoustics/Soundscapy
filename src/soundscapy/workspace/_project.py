@@ -243,7 +243,7 @@ def add_dataset(
     you may edit; ``datasets/<name>/dataset.toml``, the record of the export's name and
     hash, the read options with the format and delimiter resolved, and the number of
     responses; and the run ``<name>-status``, the survey's status as ``save_run`` saves
-    it. If anything fails, the project is left as it was.
+    it. If anything fails, the project holds and lists what it did before.
 
     The survey carries the project's settings file as its project context, so
     ``project()`` applies it as running the projection inside the project does.
@@ -458,7 +458,7 @@ def add_table(
     role ``level``, under the same name. The file is copied byte for byte to
     ``datasets/<dataset>/context/<level>.csv`` (or ``.tsv``), and its hash recorded in the
     dataset's record and the manifest, in one change to the project: if anything fails, the
-    project is left as it was. ``context_table`` returns the stored file for
+    project holds and lists what it did before. ``context_table`` returns the stored file for
     ``join_context()``.
 
     Parameters
@@ -630,12 +630,13 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
     The file is validated as ``read_angle_set()`` reads it, then copied byte for byte to
     ``angle_sets/<name>/<version>.toml``, under the name and version it declares, and its
     hash recorded in the manifest, in one change to the project: if anything fails, the
-    project is left as it was. A projection of a survey opened from the project can then
-    name the set as ``"<name>@<version>"``: a set passed in ``angle_sets=`` comes first,
-    then the project's registered sets, then the shipped ones. Each time a projection names
-    it, the stored file is checked against the recorded hash. ``angle_set()`` never sees
-    it. The set may be for a circumplex the project registers; whether it matches the
-    survey's circumplex and its number of positions is checked when it is used.
+    project holds and lists what it did before. A projection of a survey opened from the
+    project can then name the set as ``"<name>@<version>"``: a set passed in
+    ``angle_sets=`` comes first, then the project's registered sets, then the shipped ones.
+    Each time a projection names it, the stored file is checked against the recorded hash.
+    ``angle_set()`` never sees it. The set may be for a circumplex the project registers;
+    whether it matches the survey's circumplex and its number of positions is checked when
+    it is used.
 
     Parameters
     ----------
@@ -691,7 +692,7 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
     The file is validated as ``read_circumplex()`` reads it, then copied byte for byte to
     ``circumplexes/<name>/<version>.toml``, under the name and version it declares, and its
     hash recorded in the manifest, in one change to the project: if anything fails, the
-    project is left as it was. A mapping read in the project (by ``add_dataset`` or
+    project holds and lists what it did before. A mapping read in the project (by ``add_dataset`` or
     ``open_dataset``) can then name it as its ``instrument`` and ``instrument_version``: the
     project's registered circumplexes come first, then the shipped ones. Each time a
     mapping names it, the stored file is checked against the recorded hash.

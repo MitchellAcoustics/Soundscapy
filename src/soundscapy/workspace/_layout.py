@@ -84,8 +84,12 @@ RUNS: Final = PurePosixPath("runs")
 
 FOLDERS: Final = (ANGLE_SETS, CIRCUMPLEXES, DATASETS, FIGURES, RUNS)
 """The folders a new project starts with, empty."""
-FROZEN_FOLDERS: Final = (DATASETS, ANGLE_SETS, CIRCUMPLEXES)
-"""The folders holding files copied byte for byte and checked against their hashes."""
+FROZEN_FOLDERS: Final = (DATASETS, ANGLE_SETS, CIRCUMPLEXES, RUNS)
+"""The folders holding files checked against the hashes of their bytes.
+
+The copies of the user's files, and each run's sidecar, so git must not convert their line
+ends.
+"""
 
 OS_METADATA_FILES: Final = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})
 """The files macOS Finder and Windows Explorer write into a folder a user opens.
