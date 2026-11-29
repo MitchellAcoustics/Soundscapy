@@ -33,7 +33,7 @@ from soundscapy.instrument.angles import AngleSet, read_angle_set, shipped_angle
 from soundscapy.instrument.circumplex import Circumplex, shipped_circumplexes
 from soundscapy.instrument.lookup import Instruments, ProjectContext, read_circumplex
 from soundscapy.profiles import DEFAULT_PROFILE, read_settings_file
-from soundscapy.provenance import hash_bytes, hash_file
+from soundscapy.provenance import check_digest, hash_bytes, hash_file
 from soundscapy.survey.context import ContextJoinSettings, read_table_file
 from soundscapy.survey.mapping import SurveyMapping, _read_mapping, _write_mapping
 from soundscapy.survey.read import (
@@ -77,8 +77,10 @@ from soundscapy.workspace._records import (
 from soundscapy.workspace._saving import prepare_run, stage_run
 from soundscapy.workspace._settings import save_settings
 from soundscapy.workspace._store import (
+    check_finished,
     read_checked,
     read_project,
+    read_project_for_change,
     read_toml,
     transaction,
     write_manifest,
@@ -276,7 +278,8 @@ def add_dataset(
     ------
     ProjectFormatError
         If ``project`` is not a project, or ``name`` is longer than 57 characters or breaks
-        the name rule.
+        the name rule. Also if another process commits a change to the project at the same
+        time, since one process writes to a project at a time.
     ProjectEntryExistsError
         If the project holds a dataset of that name, or registers the circumplex the
         mapping names under a label this soundscapy also ships.
@@ -291,11 +294,13 @@ def add_dataset(
         ``on_scale_violation = "exclude"`` under ``[import]``; the hint names that setting,
         which applies to every dataset in the project.
     DataIntegrityError
-        If the export changed between being read and being copied, or the registered
-        circumplex the mapping names no longer has its registered bytes; the message names
-        the file and both hashes.
+        If the export changed while it was being added: it is hashed before it is read, and
+        its hash after the read, or its copy's, differs. Also if the registered circumplex
+        the mapping names no longer has its registered bytes. The message names the file
+        and both hashes.
     OutputFileLockedError
-        If a file in the project cannot be replaced because it is open in another program.
+        If a file in the project cannot be replaced because it is open in another program,
+        including one that a change which did not finish left to be put back first.
     FileFormatError
         If the export's file name is one Windows cannot hold; the hint says to rename it.
     MappingError, FileFormatError, EncodingError, ColumnCollisionError
@@ -312,7 +317,7 @@ def add_dataset(
     ``settings.toml`` ranks just above the profile.
     """
     root = Path(project)
-    manifest = read_project(root)
+    manifest = read_project_for_change(root)
     _check_dataset_name(name)
     existing = existing_name(name, manifest.datasets)
     if existing is not None:
@@ -332,9 +337,13 @@ def add_dataset(
     _check_export_name(export_path)
     context = _project_context(root, manifest)
     resolved = _mapping(mapping, context.instruments)
+    # Hashed before it is parsed, so a change during the parse shows in the copy's hash and
+    # in the hash the survey records, which is taken after the parse.
+    checked = _hash_before_read(export_path)
     survey = _read(export_path, resolved, _read_options(read_options), context)
+    _same_hash(export_path, survey.source.hash, checked, what="export")
     data = export_path.read_bytes()
-    actual = _unchanged(export_path, data, survey.source.hash, what="export")
+    actual = _unchanged(export_path, data, checked, what="export")
     status_frame, status_sidecar = prepare_run(survey, status)
     record = DatasetRecord(
         source=survey.source.name,
@@ -382,13 +391,17 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
     Raises
     ------
     ProjectFormatError
-        If ``project`` is not a project, or the dataset's ``dataset.toml`` is not a valid
-        record.
+        If ``project`` is not a project; if the dataset's ``dataset.toml`` or raw file is
+        missing, or ``dataset.toml`` is not a valid record (the message names the file); or
+        if ``dataset.toml`` does not match the manifest while a change to the project has
+        not finished (the message names the staging folder holding its journal, and the
+        hint says the project's next change puts the project back as its manifest lists it).
     DataReferenceError
         If the project holds no dataset of that name; the message lists the datasets.
     DataIntegrityError
-        If the raw file's bytes changed since the dataset was added, or the registered
-        circumplex the mapping names no longer has its registered bytes; the message names
+        If the raw file's bytes changed since the dataset was added, or while it was read;
+        if ``dataset.toml`` records a hash the manifest does not; or if the registered
+        circumplex the mapping names no longer has its registered bytes. The message names
         the file and both hashes.
     ProjectEntryExistsError
         If the project registers the circumplex the mapping names under a label this
@@ -410,12 +423,17 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
     root = Path(project)
     manifest = read_project(root)
     dataset = _dataset(root, manifest, name)
-    record = _record(root, dataset)
+    record = _listed_record(root, manifest, dataset)
     raw = root / raw_file(dataset, record.source)
     read_checked(raw, record.raw_hash, what="raw file")
     context = _project_context(root, manifest)
     mapping = _read_mapping(root / mapping_file(dataset), instruments=context.instruments)
-    return _read(raw, mapping, record.read_options, context)
+    survey = _read(raw, mapping, record.read_options, context)
+    # The parse reads the file again; the hash the survey records is taken after it.
+    what = f"raw file {os.fspath(raw)!r}"
+    hint = "no program may write to a project's raw files; restore the file's bytes as added"
+    check_digest(survey.source.hash, record.raw_hash, what=what, source="the manifest", hint=hint)
+    return survey
 
 
 def add_table(
@@ -453,8 +471,9 @@ def add_table(
     Raises
     ------
     ProjectFormatError
-        If ``project`` is not a project, or the dataset's ``dataset.toml`` is not a valid
-        record.
+        If ``project`` is not a project, or the dataset's ``dataset.toml`` is missing or not
+        a valid record. Also if another process commits a change to the project at the same
+        time, since one process writes to a project at a time.
     SettingsError
         If ``level`` is neither ``"location"`` nor ``"session"``.
     DataReferenceError
@@ -473,11 +492,13 @@ def add_table(
     EncodingError
         If the file is not UTF-8 text; the hint says to re-save it as UTF-8.
     DataIntegrityError
-        If the file changed between its key column being checked and its being copied, or
-        the registered circumplex the mapping names no longer has its registered bytes; the
+        If the file changed between its key column being checked and its being copied; if
+        the dataset's ``dataset.toml`` records a hash the manifest does not; or if the
+        registered circumplex the mapping names no longer has its registered bytes. The
         message names the file and both hashes.
     OutputFileLockedError
-        If a file in the project cannot be replaced because it is open in another program.
+        If a file in the project cannot be replaced because it is open in another program,
+        including one that a change which did not finish left to be put back first.
 
     References
     ----------
@@ -486,10 +507,10 @@ def add_table(
     the manifest, and validates the key column against the dataset's mapping.
     """
     root = Path(project)
-    manifest = read_project(root)
+    manifest = read_project_for_change(root)
     role = validate(ContextJoinSettings, {"level": level}, context="invalid add_table").level
     stored = _dataset(root, manifest, dataset)
-    record = _record(root, stored)
+    record = _listed_record(root, manifest, stored)
     old = record.context.get(role)
     if old is not None and not overwrite:
         msg = f"the dataset {stored!r} already holds a {role!r} table"
@@ -552,14 +573,18 @@ def context_table(
     Raises
     ------
     ProjectFormatError
-        If ``project`` is not a project, or the dataset's ``dataset.toml`` is not a valid
-        record.
+        If ``project`` is not a project; if the dataset's ``dataset.toml`` or the stored
+        table is missing, or ``dataset.toml`` is not a valid record (the message names the
+        file); or if ``dataset.toml`` does not match the manifest while a change to the
+        project has not finished (the message names the staging folder holding its journal,
+        and the hint says the project's next change puts the project back as its manifest
+        lists it).
     DataReferenceError
         If the project holds no dataset of that name, or the dataset no table for
         ``level``; the message lists the datasets, or the dataset's tables.
     DataIntegrityError
-        If the file's bytes changed since it was added; the message names the file and both
-        hashes.
+        If the file's bytes changed since it was added, or ``dataset.toml`` records a hash
+        the manifest does not; the message names the file and both hashes.
 
     References
     ----------
@@ -568,7 +593,7 @@ def context_table(
     root = Path(project)
     manifest = read_project(root)
     stored = _dataset(root, manifest, dataset)
-    record = _record(root, stored)
+    record = _listed_record(root, manifest, stored)
     table = record.context.get(level)
     if table is None:
         msg = f"the dataset {stored!r} has no {level!r} table; its tables: "
@@ -605,6 +630,8 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
     ------
     ProjectFormatError
         If ``project`` is not a project, or the set's name or version breaks the name rule.
+        Also if another process commits a change to the project at the same time, since one
+        process writes to a project at a time.
     DataReferenceError
         If the file does not exist.
     SettingsError
@@ -620,7 +647,8 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
         If the file changed between being read and being copied; the message names it and
         both hashes.
     OutputFileLockedError
-        If a file in the project cannot be replaced because it is open in another program.
+        If a file in the project cannot be replaced because it is open in another program,
+        including one that a change which did not finish left to be put back first.
 
     References
     ----------
@@ -628,7 +656,7 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
     ``angle_sets/<name>/<version>.toml``.
     """
     root = Path(project)
-    manifest = read_project(root)
+    manifest = read_project_for_change(root)
     source = Path(path)
     checked = _hash_before_read(source)
     _register(root, manifest, _ANGLE_SET, read_angle_set(source), source, checked)
@@ -659,7 +687,8 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
     ------
     ProjectFormatError
         If ``project`` is not a project, or the circumplex's name or version breaks the
-        name rule.
+        name rule. Also if another process commits a change to the project at the same
+        time, since one process writes to a project at a time.
     DataReferenceError
         If the file does not exist.
     SettingsError
@@ -675,7 +704,8 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
         If the file changed between being read and being copied; the message names it and
         both hashes.
     OutputFileLockedError
-        If a file in the project cannot be replaced because it is open in another program.
+        If a file in the project cannot be replaced because it is open in another program,
+        including one that a change which did not finish left to be put back first.
 
     References
     ----------
@@ -683,7 +713,7 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
     shipped circumplexes.
     """
     root = Path(project)
-    manifest = read_project(root)
+    manifest = read_project_for_change(root)
     source = Path(path)
     checked = _hash_before_read(source)
     _register(root, manifest, _CIRCUMPLEX, read_circumplex(source), source, checked)
@@ -827,6 +857,8 @@ class _RegisteredInstruments(Instruments):
         ------
         ProjectEntryExistsError
             If the installed soundscapy also ships a circumplex under that label.
+        ProjectFormatError
+            If the registered file is missing; the message names it.
         DataIntegrityError
             If the file's bytes no longer match the registered hash; the message names the
             file and both hashes, and the hint the remedy.
@@ -851,6 +883,8 @@ class _RegisteredInstruments(Instruments):
         ------
         ProjectEntryExistsError
             If the installed soundscapy also ships an angle set under that label.
+        ProjectFormatError
+            If the registered file is missing; the message names it.
         DataIntegrityError
             If the file's bytes no longer match the registered hash; the message names the
             file and both hashes, and the hint the remedy.
@@ -893,17 +927,22 @@ class _RegisteredInstruments(Instruments):
 
 
 def _unchanged(source: Path, data: bytes, checked: str, *, what: str) -> str:
-    """Return the hash of the bytes copied from ``source``, if it is the hash it was read with.
+    """Return the hash of the bytes copied from ``source``, if it is the hash it was read with."""
+    actual = hash_bytes(data)
+    _same_hash(source, actual, checked, what=what)
+    return actual
+
+
+def _same_hash(source: Path, actual: str, checked: str, *, what: str) -> None:
+    """Refuse a file being added whose hash ``actual`` is not the one it was read with.
 
     A file that changed between being checked and being copied would put bytes nobody
     checked into the project, pinned by their hash.
     """
-    actual = hash_bytes(data)
     if actual != checked:
         msg = f"the {what} {os.fspath(source)!r} changed while it was being added: it has "
         msg += f"hash {actual}, but was read with hash {checked}"
         raise DataIntegrityError(msg, hint=_CHANGED_HINT)
-    return actual
 
 
 def _mapping(
@@ -942,7 +981,42 @@ def _dataset(root: Path, manifest: Manifest, name: str) -> str:
     return listed_name(root, name, manifest.datasets, what="dataset", hint=hint)
 
 
-def _record(root: Path, dataset: str) -> DatasetRecord:
-    """Read a listed dataset's record, ``dataset.toml``."""
+def _listed_record(root: Path, manifest: Manifest, dataset: str) -> DatasetRecord:
+    """Read a listed dataset's record, ``dataset.toml``, once it agrees with the manifest.
+
+    The record must give the raw file the hash the manifest lists, and hold the context
+    tables the manifest lists, each with its listed hash: a reader trusts only the manifest.
+    A record that disagrees while a staging folder holds a journal is a change that did not
+    finish (``ProjectFormatError``); otherwise it was edited (``DataIntegrityError``, naming
+    the record and both hashes).
+    """
     path = root / dataset_file(dataset)
-    return read_toml(path, DatasetRecord, what=f"dataset record {os.fspath(path)!r}")
+    what = f"dataset record {os.fspath(path)!r}"
+    if not path.is_file():
+        check_finished(root, what=what)
+        msg = f"{what} is missing: the project lacks a file its manifest lists"
+        raise ProjectFormatError(msg, hint="restore the file from a copy of the project")
+    record = read_toml(path, DatasetRecord, what=what)
+    entry = manifest.datasets[dataset]
+    tables = {level: table.hash for level, table in record.context.items()}
+    compared: list[tuple[str, str | None, str | None]] = [
+        ("the raw file", record.raw_hash, entry.raw_hash)
+    ]
+    compared += [
+        (f"the {level!r} table", tables.get(level), entry.context.get(level))
+        for level in sorted(tables.keys() | entry.context.keys())
+    ]
+    for named, recorded, listed in compared:
+        if recorded != listed:
+            check_finished(root, what=what)
+            msg = f"{what} records {_hash_or_none(recorded)} for {named}, but the manifest "
+            msg += f"records {_hash_or_none(listed)}"
+            hint = "soundscapy alone writes dataset.toml; restore the dataset's files as they "
+            hint += "were added, or add the dataset again under another name"
+            raise DataIntegrityError(msg, hint=hint)
+    return record
+
+
+def _hash_or_none(digest: str | None) -> str:
+    """Name a hash a record or the manifest gives, or say it gives none."""
+    return "no hash" if digest is None else f"the hash {digest}"

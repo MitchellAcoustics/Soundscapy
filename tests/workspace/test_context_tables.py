@@ -188,3 +188,26 @@ def test_a_table_changed_while_being_added_is_refused(root, tmp_path, monkeypatc
     assert hash_file(source) in str(err.value)
     assert "no other program is writing to it" in err.value.hint
     assert project_files(root) == before
+
+
+def test_a_table_edited_along_with_its_hash_in_dataset_toml_is_refused(root, tmp_path):
+    add_table(root, "small", "location", _table(tmp_path))
+    stored = root / "datasets" / "small" / "context" / "location.csv"
+    record = root / "datasets" / "small" / "dataset.toml"
+    listed = hash_file(stored)
+    stored.write_bytes(stored.read_bytes().replace(b"Venice", b"Verona"))
+    edited = hash_file(stored)
+    record.write_text(record.read_text(encoding="utf-8").replace(listed, edited), encoding="utf-8")
+    again = _table(tmp_path, "LocationID,city\nA,Rome\nB,Paris\n", name="again.csv")
+    before = project_files(root)
+    # The table matches dataset.toml, but not the manifest, which only soundscapy writes; a
+    # change refuses to build on such a record too.
+    for call in (
+        lambda: context_table(root, "small", "location"),
+        lambda: add_table(root, "small", "location", again, overwrite=True),
+    ):
+        with pytest.raises(DataIntegrityError, match=re.escape(repr(str(record)))) as err:
+            call()
+        assert listed in str(err.value)
+        assert edited in str(err.value)
+    assert project_files(root) == before

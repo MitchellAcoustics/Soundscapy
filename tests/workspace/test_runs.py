@@ -138,24 +138,24 @@ def test_a_label_that_would_not_read_back_is_refused_on_saving(root, isd_coords,
     ("refused", "message"),
     [("not-a-result", "expected a Table, Coordinates or Survey"), ("integer-label", "'visits'")],
 )
-def test_a_refused_result_leaves_an_interrupted_change_as_it_was(
+def test_a_refused_result_still_clears_what_an_interrupted_change_left(
     root, isd_coords, refused, message
 ):
-    # What an interrupted change left: the next change to the project settles it, so a
-    # result refused before any change opens must leave it alone.
+    # What a change interrupted before its commit leaves: a staging folder without a
+    # journal, which moved nothing. Every change clears it before it reads the project, so
+    # a result refused after that has cleared it too, and changed nothing else.
     leftover = root / ".staging" / "0123456789abcdef"
     (leftover / "old").mkdir(parents=True)
     (leftover / "old" / "kept.txt").write_bytes(b"old copy")
-    staging = sorted(path.relative_to(root).as_posix() for path in (root / ".staging").rglob("*"))
+    before = _snapshot(root)
     result = object()
     if refused == "integer-label":
         labels = {**isd_coords.labels, "visits": np.arange(isd_coords.n())}
         result = dataclasses.replace(isd_coords, labels=labels)
     with pytest.raises(TypeError, match=re.escape(message)):
         save_run(root, "refused", result)  # ty: ignore[invalid-argument-type]  # deliberate: refused
-    after = sorted(path.relative_to(root).as_posix() for path in (root / ".staging").rglob("*"))
-    assert after == staging
-    assert (leftover / "old" / "kept.txt").read_bytes() == b"old copy"
+    assert not (root / ".staging").exists()
+    assert _snapshot(root) == before
 
 
 # --- read_run -----------------------------------------------------------------------------------
@@ -188,8 +188,9 @@ def test_a_run_saved_under_pandas_3_reads_back_with_its_null(tmp_path):
             "benches": pd.array([4, pd.NA, 12], dtype="Int64"),
         }
     )
-    # In this pandas' own text dtype: object on 2.2, str on 3, a null kept as a null.
-    pd.testing.assert_frame_equal(table.frame, expected)
+    # In this pandas' own text dtype: object on 2.2, str on 3, a null kept as a null. Exact,
+    # since parquet stores float64 bit for bit.
+    pd.testing.assert_frame_equal(table.frame, expected, check_exact=True)
     assert table.frame["city"].isna().tolist() == [False, True, False]
     assert frame_hash(table.frame) == sidecar["frame_hash"]
     assert table.name == "location"
@@ -203,9 +204,9 @@ def test_read_run_of_coordinates_gives_their_frame_with_its_dtypes(root, isd_coo
     save_run(root, "isd-project", isd_coords)
     table = read_run(root, "isd-project")
     # The saved table keeps every column's dtype but one: numpy booleans read back as
-    # pandas' nullable boolean.
+    # pandas' nullable boolean. Exact, since parquet stores float64 bit for bit.
     expected = isd_coords.to_frame().astype({COL_INCLUDED: "boolean"})
-    pd.testing.assert_frame_equal(table.frame, expected)
+    pd.testing.assert_frame_equal(table.frame, expected, check_exact=True)
     assert table.name == "isd-project"
     assert type(table.settings) is ProjectionSettings
     assert table.settings == isd_coords.settings
@@ -306,6 +307,25 @@ def test_a_run_whose_files_are_another_runs_is_refused(root, isd_survey):
     with pytest.raises(DataIntegrityError, match=re.escape(manifest.runs["all"].frame_hash)) as err:
         read_run(root, "all")
     assert manifest.runs["first"].frame_hash in str(err.value)
+
+
+def test_a_sidecar_whose_frame_hash_was_rewritten_is_refused(root, isd_survey):
+    location = pd.DataFrame({"LocationID": ["CamdenTown"], "city": ["London"]})
+    save_run(root, "joined", join_context(isd_survey, location, "location"))
+    path = root / "runs" / "joined" / "table.json"
+    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    recorded = sidecar["frame_hash"]
+    # Another table's hash, so that only the sidecar disagrees: the table still matches the
+    # manifest.
+    rewritten = frame_hash(read_run(root, "joined").frame.head(1))
+    path.write_text(json.dumps({**sidecar, "frame_hash": rewritten}), encoding="utf-8")
+    assert read_project(root).runs["joined"].frame_hash == recorded
+    table = root / "runs" / "joined" / "table.parquet"
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(table)))) as err:
+        read_run(root, "joined")
+    assert "its sidecar" in str(err.value)
+    assert recorded in str(err.value)
+    assert rewritten in str(err.value)
 
 
 def test_read_coordinates_of_a_status_run_names_its_kind(root, isd_survey):

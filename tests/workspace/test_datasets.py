@@ -22,7 +22,8 @@ from soundscapy.errors import (
     RunExistsError,
     ScaleViolationError,
 )
-from soundscapy.provenance import hash_file, hash_json
+from soundscapy.provenance import hash_bytes, hash_file, hash_json
+from soundscapy.survey import read as survey_read
 from soundscapy.survey.mapping import SurveyMapping, read_mapping, write_mapping
 from soundscapy.survey.read import ReadOptions, read_survey
 from soundscapy.workspace import (
@@ -335,3 +336,76 @@ def test_a_changed_raw_file_is_refused(root, small):
         open_dataset(root, "small")
     assert hash_file(raw) in str(err.value)
     assert hash_file(small) in str(err.value)
+
+
+def test_a_raw_file_edited_along_with_its_hash_in_dataset_toml_is_refused(root, small):
+    add_dataset(root, "small", small, _mapping())
+    raw = root / "datasets" / "small" / "raw" / "small.csv"
+    record = root / "datasets" / "small" / "dataset.toml"
+    listed = hash_file(raw)
+    with raw.open("ab") as handle:
+        handle.write(b"\n")
+    edited = hash_file(raw)
+    record.write_text(record.read_text(encoding="utf-8").replace(listed, edited), encoding="utf-8")
+    # The raw file matches dataset.toml, but not the manifest, which only soundscapy writes.
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(record)))) as err:
+        open_dataset(root, "small")
+    assert listed in str(err.value)
+    assert edited in str(err.value)
+
+
+@pytest.mark.parametrize("file", ["raw/small.csv", "dataset.toml"])
+def test_a_missing_file_the_manifest_lists_is_refused_naming_it(root, small, file):
+    add_dataset(root, "small", small, _mapping())
+    missing = root / "datasets" / "small" / file
+    missing.unlink()
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(missing)))) as err:
+        open_dataset(root, "small")
+    assert "the project lacks a file its manifest lists" in str(err.value)
+
+
+def test_a_raw_file_changed_while_it_is_read_is_refused(root, small, monkeypatch):
+    add_dataset(root, "small", small, _mapping())
+    raw = root / "datasets" / "small" / "raw" / "small.csv"
+    listed = hash_file(raw)
+    read = survey_read.read_text_table  # the parse the change must follow
+
+    def read_then_edit(*args, **kwargs):
+        table = read(*args, **kwargs)
+        with raw.open("ab") as handle:
+            handle.write(b"\n")
+        return table
+
+    monkeypatch.setattr(survey_read, "read_text_table", read_then_edit)
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(raw)))) as err:
+        open_dataset(root, "small")
+    assert listed in str(err.value)
+    assert hash_file(raw) in str(err.value)
+
+
+@pytest.mark.parametrize("restored", [False, True], ids=["rewritten", "rewritten-then-restored"])
+def test_an_export_rewritten_while_it_is_parsed_is_refused(root, small, monkeypatch, restored):
+    exported = small.read_bytes()
+    parse = survey_read.read_text_table
+    survey = _project._read_survey  # noqa: SLF001  # the read whose end the restore follows
+
+    def parse_then_rewrite(*args, **kwargs):
+        # Another program finishes writing the export while the first version is parsed.
+        table = parse(*args, **kwargs)
+        small.write_bytes(exported + f"r4,B,fourth,{COMPLETE_B}\n".encode())
+        return table
+
+    def read_then_restore(*args, **kwargs):
+        read = survey(*args, **kwargs)
+        if restored:
+            small.write_bytes(exported)
+        return read
+
+    monkeypatch.setattr(survey_read, "read_text_table", parse_then_rewrite)
+    monkeypatch.setattr(_project, "_read_survey", read_then_restore)
+    before = project_files(root)
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(small)))) as err:
+        add_dataset(root, "small", small, _mapping())
+    assert hash_bytes(exported) in str(err.value)  # the hash it was read with, before parsing
+    assert "no other program is writing to it" in err.value.hint
+    assert project_files(root) == before

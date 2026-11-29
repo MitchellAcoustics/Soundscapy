@@ -36,7 +36,13 @@ from soundscapy.workspace._layout import (
 from soundscapy.workspace._project import _dataset, open_dataset
 from soundscapy.workspace._records import ResultKind, RunSidecar
 from soundscapy.workspace._saving import prepare_run, settings_model, stage_run
-from soundscapy.workspace._store import read_json, read_project, transaction
+from soundscapy.workspace._store import (
+    check_finished,
+    read_json,
+    read_project,
+    read_project_for_change,
+    transaction,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
@@ -124,7 +130,9 @@ def save_run(
     Raises
     ------
     ProjectFormatError
-        If ``project`` is not a project, or ``name`` breaks the name rule.
+        If ``project`` is not a project, or ``name`` breaks the name rule. Also if another
+        process commits a change to the project at the same time, since one process writes
+        to a project at a time.
     RunExistsError
         If the project holds a run of that name and ``overwrite`` is false.
     TypeError
@@ -139,7 +147,9 @@ def save_run(
         back with; the message lists the operations that have one.
     OutputFileLockedError
         If the old run cannot be moved aside because one of its files is open in another
-        program, as Excel holds a file on Windows; the old run is kept.
+        program, as Excel holds a file on Windows; the old run is kept. Also if a change
+        that did not finish cannot be put back first, for the same reason; the message
+        names the staging folder that keeps its old copies.
 
     References
     ----------
@@ -147,7 +157,7 @@ def save_run(
     and a CSV copy, and ``save_run`` without ``overwrite=True`` refuses an existing run.
     """
     root = Path(project)
-    manifest = read_project(root)
+    manifest = read_project_for_change(root)
     stored = _run_name(manifest, name, overwrite=overwrite)
     frame, sidecar = prepare_run(result, stored)
     runs = dict(manifest.runs)
@@ -195,8 +205,11 @@ def read_run(project: str | os.PathLike[str], name: str) -> Table:
     ------
     ProjectFormatError
         If ``project`` is not a project; if the run's folder does not hold exactly one
-        sidecar, or its parquet file is missing (the message names it); or if the sidecar
-        is not UTF-8 JSON describing the table, or its settings do not validate.
+        sidecar, or its parquet file is missing (the message names it); if the sidecar is
+        not UTF-8 JSON describing the table, or its settings do not validate; or if the
+        table's hash is not the manifest's while a change to the project has not finished
+        (the message names the staging folder holding its journal, and the hint says the
+        project's next change puts the project back as its manifest lists it).
     DataReferenceError
         If the manifest lists no run of that name (the message lists the runs), or the
         sidecar names an operation with no settings model.
@@ -363,7 +376,8 @@ def run(
     ProjectFormatError
         If ``project`` is not a project, or the run's name breaks the name rule; with
         ``name`` unset, also if ``"<dataset>-<operation>"`` is longer than the rule's 64
-        characters. Also as ``open_dataset`` raises it.
+        characters. Also if a registered angle set the projection uses is missing, and as
+        ``open_dataset`` and ``save_run`` raise it.
     RunExistsError
         If the project holds a run of that name and ``overwrite`` is false.
     TypeError
@@ -394,7 +408,9 @@ def run(
     Notes
     -----
     The operation, its keywords, the dataset, the run's name and ``overwrite`` are checked
-    before the dataset is opened, and nothing is written unless the result is saved.
+    before the dataset is opened, and nothing is written unless the result is saved. As
+    every change to a project does, ``run`` first puts back a change to it that did not
+    finish, once the operation and its keywords are checked.
 
     References
     ----------
@@ -416,7 +432,7 @@ def run(
         msg += f"it takes {', '.join(map(repr, taken))}"
         raise TypeError(msg)
     root = Path(project)
-    manifest = read_project(root)
+    manifest = read_project_for_change(root)
     stored = _dataset(root, manifest, dataset)
     wanted = f"{stored}-{operation}" if name is _UNSET else name
     # Checked before the name rule, so that a default too long is refused as the default,
@@ -452,13 +468,13 @@ def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
         raise ProjectFormatError(msg, hint=_CHANGED_HINT)
     frame = read_parquet(table_path, sidecar.columns)
     actual = frame_hash(frame)
-    recorded = (
-        ("its sidecar", sidecar.frame_hash),
-        ("the manifest", manifest.runs[run].frame_hash),
-    )
     what = f"table {os.fspath(table_path)!r} of run {run!r}"
-    for source, expected in recorded:
-        check_digest(actual, expected, what=what, source=source, hint=_CHANGED_HINT)
+    check_digest(actual, sidecar.frame_hash, what=what, source="its sidecar", hint=_CHANGED_HINT)
+    listed = manifest.runs[run].frame_hash
+    if actual != listed:
+        # A run whose new files are in place while the manifest still lists the old ones.
+        check_finished(root, what=what)
+    check_digest(actual, listed, what=what, source="the manifest", hint=_CHANGED_HINT)
     return run, sidecar, frame
 
 

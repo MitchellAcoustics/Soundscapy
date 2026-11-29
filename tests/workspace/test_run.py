@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import re
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -18,7 +20,7 @@ from soundscapy.errors import (
     RunExistsError,
 )
 from soundscapy.instrument import read_circumplex
-from soundscapy.projection.project import project
+from soundscapy.projection.project import _project, project
 from soundscapy.provenance import hash_file
 from soundscapy.workspace import (
     add_dataset,
@@ -268,3 +270,24 @@ def test_an_edited_registered_set_named_in_settings_toml_stops_run_not_open_data
     with pytest.raises(DataIntegrityError, match=re.escape(repr(str(stored)))):
         run(root, "project", "tiers")
     assert project_files(root) == before
+
+
+def _keyword_only(function) -> set[str]:
+    parameters = inspect.signature(function).parameters.values()
+    return {param.name for param in parameters if param.kind is inspect.Parameter.KEYWORD_ONLY}
+
+
+def test_run_takes_exactly_the_keywords_of_project(tmp_path):
+    keywords = _keyword_only(project)
+    # project()'s body, which run calls, takes the same keywords and the dataset's name.
+    assert _keyword_only(_project) - {"dataset"} == keywords
+    # run takes each one: it goes on to read the project, which this folder is not.
+    for keyword in sorted(keywords):
+        given: dict[str, Any] = {keyword: "unchecked"}  # no value is checked before the read
+        with pytest.raises(ProjectFormatError, match="is not a soundscapy project"):
+            run(tmp_path, "project", "isd", **given)
+    # And no other: the refusal of another lists the ones it takes.
+    with pytest.raises(TypeError, match=re.escape("takes no keyword 'other'")) as err:
+        run(tmp_path, "project", "isd", other="unchecked")
+    taken = str(err.value).rpartition("it takes ")[2]
+    assert set(re.findall(r"'(\w+)'", taken)) == keywords

@@ -1,23 +1,28 @@
 """Reading a project, and changing it in one staged transaction that the manifest commits.
 
 Every change to a project is first written into a fresh folder under ``.staging/``.
-Committing first settles what an interrupted change left behind (see below), then writes a
-journal into its own folder: what it moves into the project, what it moves out
-of the way, the folders it creates, and the hash of the manifest it replaces. It then moves
-whatever each staged file or folder replaces (or each removed file) into that staging
-folder, moves the staged ones into place, and replaces ``manifest.json``. That last
+Committing writes a journal into that folder: what it moves into the project, what it
+moves out of the way, the folders it creates, and the hash of the manifest it replaces. It
+then moves whatever each staged file or folder replaces (or each removed file) into the
+staging folder, moves the staged ones into place, and replaces ``manifest.json``. That last
 ``os.replace`` is the commit: a failure before it moves everything back, so the project is
 left as it was. The staging folder, with the replaced files in it, is deleted only once
 nothing is left to put back.
 
-Readers trust only what the manifest lists. A process killed mid-commit leaves its staging
-folder, and the next commit settles it before it moves anything: if the manifest still has
-the hash the journal recorded, the commit never landed, so what was moved in goes back out
-and the old copies go back in; otherwise the commit landed and the old copies are deleted.
-A staging folder without a journal moved nothing, and is deleted. Settling never changes
-the manifest, so a change staged against the manifest read before it stays valid. A file
-or folder the manifest does not list is ignored by readers and replaced by the next change
-of that name. One process writes to a project at a time.
+A process killed mid-commit leaves its staging folder with its journal. The next change
+settles it before it reads anything else of the project (``read_project_for_change``): if
+the manifest still has the hash the journal recorded, the commit never landed, so what was
+moved in goes back out and the old copies go back in; otherwise the commit landed and the
+old copies are deleted. A staging folder without a journal moved nothing, and is deleted.
+Settling never changes the manifest; it puts the project back as its manifest lists it. A
+commit refuses to start while another staging folder holds a journal, since one process
+writes to a project at a time.
+
+Readers never settle, since a reader may run while another process commits. They trust
+only what the manifest lists, and check a file that records hashes of its own, such as a
+dataset's ``dataset.toml``, against it; a disagreement while a journal waits in
+``.staging/`` is a change that did not finish (``check_finished``). A file or folder the
+manifest does not list is ignored by readers and replaced by the next change of that name.
 """
 
 from __future__ import annotations
@@ -42,9 +47,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "Transaction",
+    "check_finished",
+    "interrupted_change",
     "read_checked",
     "read_json",
     "read_project",
+    "read_project_for_change",
     "read_toml",
     "transaction",
     "write_manifest",
@@ -54,6 +62,9 @@ __all__ = [
 # Written into a staging folder before a commit moves anything, and deleted once nothing in
 # the folder needs putting back.
 _JOURNAL: Final = "journal.json"
+# The workspace functions that change a project, each of which first settles a change that
+# did not finish.
+_CHANGES: Final = "add_dataset, add_table, register_angle_set, register_circumplex, save_run or run"
 
 
 def read_project(project: str | os.PathLike[str]) -> Manifest:
@@ -99,6 +110,103 @@ def read_project(project: str | os.PathLike[str]) -> Manifest:
         raise ProjectFormatError(msg, hint=hint)
     validate(ProjectFile, table, error=ProjectFormatError, context=what)
     return _manifest(root)
+
+
+def read_project_for_change(project: str | os.PathLike[str]) -> Manifest:
+    """Read a project's manifest for a change, after settling any change that did not finish.
+
+    Every workspace function that changes a project starts here, before it reads any other
+    file of the project, so that it builds on the project as its manifest lists it. Each
+    staging folder holding a journal is settled: what its change moved is put back unless
+    its commit landed. Then every staging folder is deleted, one without a journal having
+    moved nothing. A change refused after this has still settled the one that did not
+    finish, which only puts the project back as its manifest lists it.
+
+    Parameters
+    ----------
+    project : str or os.PathLike
+        The project folder.
+
+    Returns
+    -------
+    Manifest
+        The manifest, the list of everything the project holds.
+
+    Raises
+    ------
+    ProjectFormatError
+        As ``read_project`` raises it.
+    OutputFileLockedError
+        If a change that did not finish cannot be put back, because a file it moved is open
+        in another program or a folder is not writable: the message names the staging
+        folder that keeps its old copies, and the next change tries again.
+    """
+    root = Path(project)
+    manifest = read_project(root)
+    staging = root / STAGING
+    if staging.is_dir():
+        for leftover in sorted(staging.iterdir()):
+            if (leftover / _JOURNAL).is_file():
+                _settle(root, leftover)
+            # A part that cannot be deleted now has no journal, so a later change deletes it.
+            shutil.rmtree(leftover, ignore_errors=True)
+        with contextlib.suppress(OSError):  # not empty: a part a later change deletes
+            staging.rmdir()
+    return manifest
+
+
+def interrupted_change(root: Path) -> Path | None:
+    """Return the staging folder of a change to the project that did not finish, if any.
+
+    A staging folder holding a journal belongs to a change that began its commit and has
+    not finished it: one a killed process left, or one another process is committing now.
+
+    Parameters
+    ----------
+    root : pathlib.Path
+        The project folder.
+
+    Returns
+    -------
+    pathlib.Path or None
+        The first such folder, by name; ``None`` when there is none.
+    """
+    staging = root / STAGING
+    if not staging.is_dir():
+        return None
+    journaled = (folder for folder in sorted(staging.iterdir()) if (folder / _JOURNAL).is_file())
+    return next(journaled, None)
+
+
+def check_finished(root: Path, *, what: str) -> None:
+    """Raise ``ProjectFormatError`` if a change to the project did not finish.
+
+    A reader calls it when a file disagrees with the manifest, before it reports the
+    disagreement as an edit: while a change has not finished, its files can be in place
+    while the manifest still lists the old ones, and the next change puts the old ones back.
+
+    Parameters
+    ----------
+    root : pathlib.Path
+        The project folder.
+    what : str
+        What disagrees with the manifest, naming it, such as
+        ``"dataset record '/study/datasets/isd/dataset.toml'"``; it starts the message.
+
+    Raises
+    ------
+    ProjectFormatError
+        If a staging folder holds a journal; the message names that folder, and the hint
+        says the project's next change first puts the project back as its manifest lists it.
+    """
+    folder = interrupted_change(root)
+    if folder is not None:
+        msg = f"{what} does not match the manifest: a change to the project "
+        msg += f"{os.fspath(root)!r} did not finish, or another process is still writing it, "
+        msg += f"and its staging folder {os.fspath(folder)!r} holds its journal"
+        hint = f"if no other program is changing the project, its next change ({_CHANGES}) "
+        hint += "first puts it back as its manifest lists it; then read it again"
+        raise ProjectFormatError(msg, hint=hint)
 
 
 def _manifest(root: Path) -> Manifest:
@@ -233,11 +341,20 @@ def read_checked(path: Path, expected: str, *, what: str) -> bytes:
 
     Raises
     ------
+    ProjectFormatError
+        If the file does not exist: the project lacks a file its manifest lists. The message
+        names it.
     DataIntegrityError
         If the bytes' hash is not ``expected``; the message names the file and both hashes.
     """
-    data = path.read_bytes()
-    check_digest(hash_bytes(data), expected, what=f"{what} {os.fspath(path)!r}")
+    named = f"{what} {os.fspath(path)!r}"
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError as err:
+        msg = f"{named} is missing: the project lacks a file its manifest lists"
+        hint = "restore the file from a copy of the project, or add it to the project again"
+        raise ProjectFormatError(msg, hint=hint) from err
+    check_digest(hash_bytes(data), expected, what=named)
     return data
 
 
@@ -369,13 +486,14 @@ class Transaction:
     def commit(self, manifest: Manifest) -> None:
         """Move the staged changes into place, then replace the manifest: the commit.
 
-        Any staging folder an interrupted change left behind is settled first: if its
-        commit never landed, everything it moved is put back; then the folder is deleted.
-        A journal of the moves to come is then written into this change's staging folder.
-        Each file or folder being replaced or removed is moved into the staging folder;
-        then each staged one is moved to its place; then ``manifest.json`` is replaced. If
-        any step fails, every step already done is undone, so the project's files and
-        manifest are as they were, and the error is raised.
+        It first refuses if another staging folder holds a journal: that change did not
+        finish, or another process is committing it, and one process writes to a project
+        at a time. ``read_project_for_change`` settles such a change before a change reads
+        the project. A journal of the moves to come is then written into this change's
+        staging folder. Each file or folder being replaced or removed is moved into the
+        staging folder; then each staged one is moved to its place; then ``manifest.json``
+        is replaced. If any step fails, every step already done is undone, so the project's
+        files and manifest are as they were, and the error is raised.
 
         Parameters
         ----------
@@ -384,25 +502,29 @@ class Transaction:
 
         Raises
         ------
+        ProjectFormatError
+            If another staging folder holds a journal; the message names it, and nothing of
+            this change has moved.
         OutputFileLockedError
             If a file or folder cannot be moved, or the manifest replaced, because of its
             permissions, as when a file in it is open in Excel on Windows; the message names
             the path in the project. Nothing has changed. Also if a step fails and putting
             something back fails too: the message names the staging folder that keeps the
-            old copies, which the next commit puts back, and the error is chained to the
-            one that stopped the commit. Also if an interrupted change cannot be put back,
-            because a file it moved is open in another program or a folder is not
-            writable: the message names the staging folder that keeps its old copies, and
-            nothing of this change has moved.
+            old copies, which the next change puts back, and the error is chained to the
+            one that stopped the commit. When what stopped the commit is not an
+            ``Exception``, such as ``KeyboardInterrupt``, that is raised instead, with the
+            failure to put things back added to it as a note.
         """
         root = self._root
-        for leftover in list(self._folder.parent.iterdir()):
-            if leftover == self._folder:
-                continue
-            if (leftover / _JOURNAL).is_file():
-                _settle(root, leftover)
-            # A part that cannot be deleted now has no journal, so a later commit deletes it.
-            shutil.rmtree(leftover, ignore_errors=True)
+        other = interrupted_change(root)
+        if other is not None:
+            msg = f"cannot commit a change to {os.fspath(root)!r}: another change to it did "
+            msg += "not finish, or is being committed, and its staging folder "
+            msg += f"{os.fspath(other)!r} holds its journal; one process writes to a project at "
+            msg += "a time"
+            hint = "if no other program is changing the project, make the change again: it "
+            hint += "first puts back the one that did not finish"
+            raise ProjectFormatError(msg, hint=hint)
         replaced = dict.fromkeys((*self._staged, *self._removed))
         moved_aside = [relpath for relpath in replaced if (root / relpath).exists()]
         created = dict.fromkeys(
@@ -426,25 +548,37 @@ class Transaction:
                 _move(self._new / relpath, root / relpath, named=root / relpath)
             write_manifest(root, manifest)
         except BaseException as err:
-            _settle(root, self._folder, cause=err)
+            undo_failed: OutputFileLockedError | None = None
+            try:
+                _settle(root, self._folder, cause=err)
+            except OutputFileLockedError as failed:
+                if isinstance(err, Exception):
+                    raise
+                undo_failed = failed
+            if undo_failed is not None:
+                # An interrupt stays the interrupt, so the program stops as it was asked to.
+                err.add_note(f"{undo_failed} ({undo_failed.hint})")
             raise
-        # Committed: without its journal, the folder holds only old copies that may go.
-        (self._folder / _JOURNAL).unlink()
+        # Committed: without its journal, the folder holds only old copies that may go. A
+        # journal that cannot be deleted stays, and the next change settles it as landed.
+        with contextlib.suppress(OSError):
+            (self._folder / _JOURNAL).unlink()
 
 
 @contextlib.contextmanager
 def transaction(root: Path) -> Generator[Transaction, None, None]:
     """Open a staged change to a project; its staging folder is deleted when the block ends.
 
-    Opening it only makes a fresh staging folder. A staging folder an interrupted change
-    left behind is settled by ``Transaction.commit``, before it moves anything, so a block
-    that raises before committing leaves it as it is. Stage the change in the block, then
-    call ``Transaction.commit``.
+    Opening it only makes a fresh staging folder; it settles nothing, so a block that
+    raises before committing leaves a staging folder an interrupted change left as it is.
+    Read the project with ``read_project_for_change`` first, which settles such a folder,
+    then stage the change in the block and call ``Transaction.commit``, which refuses while
+    another staging folder holds a journal.
 
     Parameters
     ----------
     root : pathlib.Path
-        The project folder, already read with ``read_project``.
+        The project folder, already read with ``read_project_for_change``.
 
     Yields
     ------
@@ -457,10 +591,10 @@ def transaction(root: Path) -> Generator[Transaction, None, None]:
     try:
         yield Transaction(root, folder)
     finally:
-        # A journal still there means old copies wait in the folder for the next commit.
+        # A journal still there means old copies wait in the folder for the next change.
         if not (folder / _JOURNAL).exists():
             shutil.rmtree(folder, ignore_errors=True)
-            with contextlib.suppress(OSError):  # not empty: a leftover a later commit deletes
+            with contextlib.suppress(OSError):  # not empty: a leftover a later change deletes
                 staging.rmdir()
 
 
@@ -475,7 +609,7 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
     Raises
     ------
     OutputFileLockedError
-        If a step fails. The journal stays, so the next commit tries again; the message
+        If a step fails. The journal stays, so the next change tries again; the message
         names ``folder``, which keeps the old copies, and the error is chained to ``cause``,
         or else to the first failure.
     """

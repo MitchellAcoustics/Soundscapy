@@ -1204,7 +1204,7 @@ which is why the integrity error is `DataIntegrityError` (not `IntegrityError`, 
 | `DataIntegrityError` | ValueError | a hash does not match (names both hashes) |
 | `HashSchemeError` | ValueError | unknown hash prefix |
 | `DownloadError` | OSError | HTTP or connection failure |
-| `ProjectFormatError` | ValueError | project files missing, malformed or of an unknown format version |
+| `ProjectFormatError` | ValueError | project files missing, malformed or of an unknown format version. Amended at S4 code review (applied 2026-11-29): also a change to the project that did not finish, met by a reader whose file disagrees with the manifest or by another change's commit (§6.18) |
 | `RunExistsError` | FileExistsError | `save_run` without `overwrite=True` |
 | `ProjectEntryExistsError` | FileExistsError | the project already holds the entry being added: a dataset name, a context table's level (`add_table` without `overwrite=True`) or a registered angle set or circumplex label with other bytes; also a registered name that soundscapy ships, or one equal to a registered name after case-folding but spelled otherwise, and, at lookup, a registered label that the installed soundscapy also ships (§6.18). Amended at S4 plan review (applied 2026-11-28) |
 | `OutputFileExistsError` | FileExistsError | `export` or `export_run` without `overwrite=True` onto an existing file, or onto a parquet target whose `<stem>.json` exists (§6.16). Amended at S4 plan review (applied 2026-11-28) |
@@ -2419,11 +2419,25 @@ it moves aside, the folders it creates and the hash of the manifest it replaces)
 whatever it replaces or removes, moves the staged files and folders into place, and replaces
 `manifest.json` last, through a temporary file and `os.replace`. That replacement is the
 commit point: a failure before it moves everything back, so a failed or interrupted call leaves
-the project as it was. A change interrupted mid-commit (the process killed) is settled by the
-next change from its journal: if the manifest still has the recorded hash, what was moved in
-goes back out and the old copies go back in; otherwise the old copies are deleted. Readers
-trust only what the manifest lists; a file or folder it does not list is ignored, and replaced
-by the next write of that name. One process writes to a project at a time; M1 has no lock.
+the project as it was. A change interrupted mid-commit (the process killed) is settled from its
+journal by the next change (`add_dataset`, `add_table`, `register_angle_set`,
+`register_circumplex`, `save_run` or `run`) before that change reads anything else of the
+project, even when it is then refused: if the manifest still has the recorded hash, what was
+moved in goes back out and the old copies go back in; otherwise the old copies are deleted. A
+staging folder without a journal moved nothing, and is deleted. Settling never changes the
+manifest; it puts the project back as its manifest lists it. A commit refuses with
+`ProjectFormatError`, before it moves anything, while another staging folder holds a journal.
+Readers never settle, since a reader may run while another process commits. They trust only
+what the manifest lists, and check what records hashes of its own against it: `dataset.toml`
+must give the raw file the manifest's hash and hold the manifest's context tables with their
+hashes, and a run's table must have the manifest's frame hash. A disagreement while a staging
+folder holds a journal is a change that did not finish: `ProjectFormatError` naming that
+folder, whose hint says the project's next change puts the project back as its manifest lists
+it. Otherwise it is an edit: `DataIntegrityError` naming the file and both hashes. A file or
+folder the manifest does not list is ignored, and replaced by the next write of that name. One
+process writes to a project at a time; M1 has no lock. Amended at S4 code review (applied
+2026-11-29): the next change settles an interrupted one before it reads the project, not as it
+commits, and readers check `dataset.toml` against the manifest.
 
 **Frozen and editable files.** Frozen, and hash-checked whenever they are used, with
 `DataIntegrityError` naming the file and both hashes: raw files, context tables and registered
