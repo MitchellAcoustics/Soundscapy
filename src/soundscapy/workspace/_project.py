@@ -77,6 +77,7 @@ from soundscapy.workspace._records import (
 from soundscapy.workspace._saving import prepare_run, stage_run
 from soundscapy.workspace._settings import save_settings
 from soundscapy.workspace._store import (
+    check_not_changing,
     read_checked,
     read_project,
     read_project_for_change,
@@ -1009,32 +1010,34 @@ def _listed_record(root: Path, manifest: Manifest, dataset: str) -> DatasetRecor
     tables the manifest lists, each with its listed hash: a reader trusts only the manifest.
     A record that is missing, unreadable or disagrees because of a change, one that did not
     finish or one committed while it was read, raises ``ProjectFormatError``
-    (``reading_listed``); otherwise a missing or malformed record raises
+    (``check_not_changing``); otherwise a missing or malformed record raises
     ``ProjectFormatError`` naming it, and one that disagrees was edited
     (``DataIntegrityError``, naming it and both hashes).
     """
     path = root / dataset_file(dataset)
     what = f"dataset record {os.fspath(path)!r}"
     # A change moves the record aside before it moves the new one in, so a reader can find
-    # it missing, or the new one, while the change has not finished, or as it commits.
+    # it missing while the change has not finished, or as it commits.
     with reading_listed(root, manifest):
         record = read_toml(path, DatasetRecord, what=what)
-        entry = manifest.datasets[dataset]
-        tables = {level: table.hash for level, table in record.context.items()}
-        compared: list[tuple[str, str | None, str | None]] = [
-            ("the raw file", record.raw_hash, entry.raw_hash)
-        ]
-        compared += [
-            (f"the {level!r} table", tables.get(level), entry.context.get(level))
-            for level in sorted(tables.keys() | entry.context.keys())
-        ]
-        for named, recorded, listed in compared:
-            if recorded != listed:
-                msg = f"{what} records {_hash_or_none(recorded)} for {named}, but the manifest "
-                msg += f"records {_hash_or_none(listed)}"
-                hint = "soundscapy alone writes dataset.toml; restore the dataset's files as "
-                hint += "they were added, or add the dataset again under another name"
-                raise DataIntegrityError(msg, hint=hint)
+    entry = manifest.datasets[dataset]
+    tables = {level: table.hash for level, table in record.context.items()}
+    compared: list[tuple[str, str | None, str | None]] = [
+        ("the raw file", record.raw_hash, entry.raw_hash)
+    ]
+    compared += [
+        (f"the {level!r} table", tables.get(level), entry.context.get(level))
+        for level in sorted(tables.keys() | entry.context.keys())
+    ]
+    for named, recorded, listed in compared:
+        if recorded != listed:
+            msg = f"{what} records {_hash_or_none(recorded)} for {named}, but the manifest "
+            msg += f"records {_hash_or_none(listed)}"
+            # Outside any handler, so a change is reported with no edit report chained to it.
+            check_not_changing(root, manifest, found=msg)
+            hint = "soundscapy alone writes dataset.toml; restore the dataset's files as they "
+            hint += "were added, or add the dataset again under another name"
+            raise DataIntegrityError(msg, hint=hint)
     return record
 
 

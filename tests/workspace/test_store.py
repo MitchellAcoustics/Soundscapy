@@ -938,6 +938,27 @@ def test_a_reader_that_meets_a_killed_change_put_back_before_it_checks_says_so(
     assert location_cities(study) == ["Venice", "London"]
 
 
+@pytest.mark.parametrize("reader", list(_DATASET_READERS))
+@pytest.mark.parametrize(
+    ("put_back", "reported"),
+    [(False, "did not finish"), (True, "changed while it was being read")],
+    ids=["not-finished", "put-back-as-it-reads"],
+)
+def test_a_record_that_disagrees_because_of_a_change_is_reported_as_the_change_alone(
+    study, tmp_path, monkeypatch, reader, put_back, reported
+):
+    overwrite = _venice_then_paris(study, tmp_path)
+    _interrupted(study, overwrite)
+    if put_back:
+        after_call(monkeypatch, _project, "read_toml", lambda: read_project_for_change(study))
+    # The record the reader reads is the killed change's, which the manifest does not list.
+    with pytest.raises(ProjectFormatError, match=reported) as err:
+        _DATASET_READERS[reader](study)
+    # Only the change is reported: no edit report is chained to it, so a traceback does not
+    # show the record as edited first.
+    assert err.value.__context__ is None
+
+
 def test_a_table_interrupted_for_one_level_is_put_back_before_another_level_is_added(
     study, tmp_path
 ):
