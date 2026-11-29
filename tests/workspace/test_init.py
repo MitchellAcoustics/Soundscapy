@@ -76,6 +76,13 @@ def test_a_git_clone_that_converts_line_ends_keeps_the_manifest_and_staging_byte
     hook_repository = tmp_path / "hook-repository.git"
     monkeypatch.setenv("GIT_DIR", str(hook_repository))
     monkeypatch.setenv("GIT_INDEX_FILE", str(hook_repository / "index"))
+    # A user's own git attributes and ignore files, which the git calls below must not pick
+    # up: these would check settings.toml out unconverted, and leave .staging/ uncommitted.
+    user_config = tmp_path / "user-config"
+    (user_config / "git").mkdir(parents=True)
+    (user_config / "git" / "attributes").write_bytes(b"* text=auto eol=lf\n")
+    (user_config / "git" / "ignore").write_bytes(b".staging/\n")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(user_config))
     root = init_project(tmp_path / "study")
     # What a change killed mid-commit leaves, which a project can be committed with: settling
     # it compares manifest.json's bytes with the journal's hash, and puts the old copy back.
@@ -87,14 +94,21 @@ def test_a_git_clone_that_converts_line_ends_keeps_the_manifest_and_staging_byte
         (root / relpath).parent.mkdir(parents=True, exist_ok=True)
         (root / relpath).write_bytes(data)
     kept = {"manifest.json": (root / "manifest.json").read_bytes(), **staged}
-    # The user's and the system's git settings are left out, so only these apply. So is
-    # every inherited GIT_ variable: git exports GIT_DIR and GIT_INDEX_FILE to a hook's
-    # commands, and with them these git calls would commit to that repository instead, and
-    # GIT_CONFIG_PARAMETERS would pass a parent's "git -c" settings on.
-    empty = tmp_path / "gitconfig"
-    empty.write_bytes(b"")
+    # Only the git settings given here apply. HOME and XDG_CONFIG_HOME name an empty folder,
+    # so the user's config, attributes and ignore files are not read, on any git version, and
+    # GIT_CONFIG_NOSYSTEM and GIT_ATTR_NOSYSTEM leave out the system's config and attributes.
+    # Every inherited GIT_ variable is left out too: git exports GIT_DIR and GIT_INDEX_FILE
+    # to a hook's commands, and with them these git calls would commit to that repository
+    # instead, and GIT_CONFIG_PARAMETERS would pass a parent's "git -c" settings on.
+    no_settings = tmp_path / "git-home"
+    no_settings.mkdir()
     inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
-    env = inherited | {"GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1"}
+    env = inherited | {
+        "HOME": str(no_settings),
+        "XDG_CONFIG_HOME": str(no_settings),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_ATTR_NOSYSTEM": "1",
+    }
     author = ["-c", "user.name=soundscapy", "-c", "user.email=tests@example.invalid"]
 
     def git(*args: str) -> None:
