@@ -491,6 +491,28 @@ def test_a_put_back_whose_journal_cannot_be_deleted_names_its_staging_folder(
     assert_put_back(project, before, manifest)
 
 
+def test_a_put_back_whose_journal_stays_is_not_reported_later_as_landed(project, monkeypatch):
+    before = project_files(project)
+    manifest = _manifest(project)
+    with monkeypatch.context() as patch:
+        # The commit is stopped at the manifest and put back in full, but its journal is
+        # held open by another program, and still is when the next change settles it.
+        patch.setattr(os, "replace", _manifest_refused(project, _disk_full, once=True))
+        patch.setattr(Path, "unlink", _journal_locked(Path.unlink))
+        with pytest.raises(OutputFileLockedError) as failed:
+            _commit_changes(project)
+        with pytest.raises(OutputFileLockedError) as later:
+            read_project_for_change(project)
+    assert "(it was put back)" in str(failed.value)
+    # The put-back wrote the manifest one revision on, so the later change cannot tell this
+    # journal from a landed commit's: it says only that the project is as its manifest lists
+    # it, never that the change, which was not saved, landed.
+    assert "landed" not in str(later.value)
+    assert "(the project is as its manifest lists it)" in str(later.value)
+    read_project_for_change(project)
+    assert_put_back(project, before, manifest)
+
+
 def test_a_journal_another_process_deleted_first_counts_as_deleted(project, monkeypatch):
     before = project_files(project)
     manifest = _manifest(project)

@@ -724,9 +724,10 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
     The commit landed if and only if the manifest no longer has the hash the journal
     recorded. Unless it landed, ``_put_back`` moves everything back; then the manifest is
     written again, listing what it listed, one revision on, before the journal goes (see
-    the module docstring). A commit that landed needs nothing moved. A journal that is
-    already gone when it is deleted, as when another process settling the same change
-    deleted it first, counts as deleted.
+    the module docstring). A commit that landed needs nothing moved, nor does a journal an
+    earlier settle put back in full but could not delete: its manifest is one revision on
+    too, so it is judged the same way. A journal that is already gone when it is deleted,
+    as when another process settling the same change deleted it first, counts as deleted.
 
     Raises
     ------
@@ -736,7 +737,10 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
         any old copies not yet back, and the error is chained to ``cause``, or else to the
         first failure. Also if the journal cannot be deleted once the change is settled:
         the message names ``folder``, which keeps it for the next change to delete, and the
-        error is chained to ``cause``, or else to the failure to delete it.
+        error is chained to ``cause``, or else to the failure to delete it. The message
+        says the change was put back, or that its commit landed, only when this call put
+        it back or ``cause`` stopped its commit; otherwise it says only that the project
+        is as its manifest lists it.
     """
     journal_path = folder / _JOURNAL
     journal = json.loads(journal_path.read_text(encoding="utf-8"))
@@ -763,8 +767,16 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
         journal_path.unlink(missing_ok=True)
     except OSError as err:  # open in another program, or the folder not writable
         # The project is as its manifest lists it, and that manifest no longer has the hash
-        # the journal recorded, so the next change settles the journal as landed.
-        settled = "its commit landed" if landed else "it was put back"
+        # the journal recorded, so the next change settles the journal as landed. A put-back
+        # also leaves its manifest one revision on, so only the call that ran the commit or
+        # the put-back can say which happened: a settle that finds the commit landed and has
+        # no cause may be meeting a journal an earlier put-back failed to delete.
+        if not landed:
+            settled = "it was put back"
+        elif cause is not None:
+            settled = "its commit landed"
+        else:
+            settled = "the project is as its manifest lists it"
         msg = f"a change to {os.fspath(root)!r} is settled ({settled}), but its journal "
         msg += f"could not be deleted: {err}; its staging folder {os.fspath(folder)!r} "
         msg += "keeps it"
