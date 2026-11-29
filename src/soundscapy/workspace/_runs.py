@@ -398,8 +398,9 @@ def run(
         characters. Also if a registered angle set the projection uses is missing, and as
         ``open_dataset`` and ``save_run`` raise it. The result is saved by ``save_run``,
         which reads the project again: a change another process commits while the
-        operation runs is kept, and one committed or put back while the result is saved is
-        refused.
+        operation runs is kept. If one is committed or put back while the result is being
+        saved, it is ``run``'s save that is refused, not the other change: nothing of the
+        result is written, and the hint says to make the change again.
     RunExistsError
         If the project holds a run of that name and ``overwrite`` is false.
     TypeError
