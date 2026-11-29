@@ -373,10 +373,7 @@ def add_dataset(
         msg += f"data frames are not supported, got {type(source).__name__}"
         raise TypeError(msg)
     export_path = Path(source)
-    # The raw copy's name, composed (NFC) as git stores a file name: a name macOS gives
-    # decomposed would otherwise be recorded in a form a clone on Linux or Windows lacks.
-    kept = unicodedata.normalize("NFC", export_path.name)
-    _check_export_name(export_path, kept)
+    kept = _kept_name(export_path)
     context = _project_context(root, manifest)
     resolved = _mapping(mapping, context.instruments)
     # Hashed before it is parsed, so a change during the parse shows in the copy's hash and
@@ -932,13 +929,17 @@ def _check_dataset_name(name: str) -> None:
     check_name(name, what="dataset")
 
 
-def _check_export_name(source: Path, kept: str) -> None:
-    """Refuse an export whose file name, as its raw copy keeps it, Windows cannot hold."""
+def _kept_name(source: Path) -> str:
+    """Return the name the export's raw copy keeps, refusing one Windows cannot hold."""
+    # Composed (NFC) as git stores a file name: a name macOS gives decomposed would
+    # otherwise be recorded in a form a clone on Linux or Windows lacks.
+    kept = unicodedata.normalize("NFC", source.name)
     problem = file_name_problem(kept)
     if problem is not None:
         msg = f"the export {os.fspath(source)!r} cannot be added: the project keeps it under "
         msg += f"its file name, and {kept!r} is not allowed: {problem}"
         raise FileFormatError(msg, hint=_FILE_NAME_HINT)
+    return kept
 
 
 def _project_context(root: Path, manifest: Manifest) -> ProjectContext:
