@@ -220,7 +220,9 @@ def check_not_changing(root: Path, manifest: Manifest, *, found: str) -> None:
         If a staging folder holds a journal: the message names that folder, and the hint
         says the project's next change first puts the project back as its manifest lists
         it. Also if the manifest is no longer ``manifest``: the message says the project
-        changed while it was being read, and the hint says to read it again.
+        changed while it was being read, and the hint says to read it again. Either is
+        raised alone, without the error a reader was handling: ``found`` already starts
+        its message, and a traceback that showed that error first would report an edit.
     """
     folder = _interrupted_change(root)
     if folder is not None:
@@ -229,11 +231,11 @@ def check_not_changing(root: Path, manifest: Manifest, *, found: str) -> None:
         msg += f"{os.fspath(folder)!r} holds its journal"
         hint = f"if no other program is changing the project, its next change ({_CHANGES}) "
         hint += "first puts it back as its manifest lists it; then read it again"
-        raise ProjectFormatError(msg, hint=hint)
+        raise ProjectFormatError(msg, hint=hint) from None
     if _manifest(root) != manifest:
         msg = f"{found}; the project {os.fspath(root)!r} changed while it was being read, "
         msg += "as another process committed a change to it or put one back"
-        raise ProjectFormatError(msg, hint="read it again")
+        raise ProjectFormatError(msg, hint="read it again") from None
 
 
 @contextlib.contextmanager

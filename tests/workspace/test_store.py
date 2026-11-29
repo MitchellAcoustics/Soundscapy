@@ -551,6 +551,16 @@ def _kept(study: Path) -> Survey:
     return survey.select([True, False])
 
 
+def _assert_reported_alone(err: BaseException) -> None:
+    """A traceback of ``err`` shows no other error with it.
+
+    A reader that meets a change reports the change alone, not chained to the edit report
+    it would otherwise have made, which a traceback would show first.
+    """
+    assert err.__cause__ is None
+    assert err.__context__ is None or err.__suppress_context__
+
+
 def _assert_unfinished(read: Callable[[], object], leftover: Path) -> None:
     """``read`` reports the change whose staging folder is ``leftover`` as one not finished.
 
@@ -561,6 +571,7 @@ def _assert_unfinished(read: Callable[[], object], leftover: Path) -> None:
     assert "did not finish" in str(err.value)
     assert "add_table" in err.value.hint
     assert "save_run" in err.value.hint
+    _assert_reported_alone(err.value)
 
 
 @pytest.mark.parametrize(
@@ -661,6 +672,7 @@ def _assert_changed_while_read(read: Callable[[], object], root: Path) -> None:
     assert repr(str(root)) in str(err.value)
     assert "read it again" in err.value.hint
     assert not (root / ".staging").exists()  # the change finished
+    _assert_reported_alone(err.value)
 
 
 @pytest.mark.parametrize("reader", list(_DATASET_READERS))
@@ -954,9 +966,8 @@ def test_a_record_that_disagrees_because_of_a_change_is_reported_as_the_change_a
     # The record the reader reads is the killed change's, which the manifest does not list.
     with pytest.raises(ProjectFormatError, match=reported) as err:
         _DATASET_READERS[reader](study)
-    # Only the change is reported: no edit report is chained to it, so a traceback does not
-    # show the record as edited first.
-    assert err.value.__context__ is None
+    # Only the change is reported: a traceback does not show the record as edited first.
+    _assert_reported_alone(err.value)
 
 
 def test_a_table_interrupted_for_one_level_is_put_back_before_another_level_is_added(
