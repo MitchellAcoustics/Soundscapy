@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import gc
 import math
 import os
 import re
 import tempfile
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -416,13 +418,45 @@ def test_running_out_of_memory_while_reading_is_not_reported_as_a_damaged_file(
     path = tmp_path / "table.parquet"
     columns = write_parquet(pd.DataFrame({"a": [1.0]}), path)
 
-    def out_of_memory(_source):
+    def out_of_memory(_parquet_file, *_args, **_kwargs):
         msg = "malloc of size 1073741824 failed"
         raise pa.ArrowMemoryError(msg)
 
-    monkeypatch.setattr(pq, "read_table", out_of_memory)
+    monkeypatch.setattr(pq.ParquetFile, "read", out_of_memory)
     with pytest.raises(pa.ArrowMemoryError, match="malloc of size 1073741824 failed"):
         read_parquet(path, columns)
+
+
+def test_no_reference_to_the_file_outlives_the_read(tmp_path, monkeypatch):
+    # A reference to the opened file that pyarrow drops on one of its worker threads after
+    # the read returns can hang interpreter exit: the worker waits for the GIL while exit
+    # waits for the worker. So none may be left once read_parquet returns or raises.
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    good = tmp_path / "good.parquet"
+    columns = write_parquet(pd.DataFrame({"a": [1.0, 2.0]}), good)
+    mistyped = tmp_path / "mistyped.parquet"  # text where float64 was recorded
+    pq.write_table(pa.table({"a": pa.array(["x", None])}), mistyped)
+    opened: list[weakref.ref[object]] = []
+    open_path = Path.open
+
+    def recording_open(self, *args, **kwargs):
+        handle = open_path(self, *args, **kwargs)
+        opened.append(weakref.ref(handle))
+        return handle
+
+    monkeypatch.setattr(Path, "open", recording_open)
+    outlived = 0
+    for _ in range(50):
+        read_parquet(good, columns)
+        gc.collect()
+        outlived += opened[-1]() is not None
+        with pytest.raises(FileFormatError):
+            read_parquet(mistyped, columns)
+        gc.collect()
+        outlived += opened[-1]() is not None
+    assert len(opened) == 100  # each read opened its file once, through Path.open
+    assert outlived == 0
 
 
 def test_reading_refuses_a_file_whose_columns_differ_from_the_kinds(tmp_path):
