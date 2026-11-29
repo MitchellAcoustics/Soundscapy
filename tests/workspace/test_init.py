@@ -15,7 +15,7 @@ from soundscapy.workspace import init_project
 from soundscapy.workspace._records import Manifest, ProjectFile
 from soundscapy.workspace._store import read_project
 
-_EMPTY = Manifest(datasets={}, runs={}, angle_sets=(), circumplexes=())
+_EMPTY = Manifest(revision=0, datasets={}, runs={}, angle_sets=(), circumplexes=())
 # The files and folders of a new project (spec section 6.18, with the circumplexes folder
 # and the .gitattributes file this slice adds).
 _FILES = {"soundscapy-project.toml", "settings.toml", "manifest.json", ".gitattributes"}
@@ -34,6 +34,7 @@ def test_init_project_creates_the_files_and_empty_folders(tmp_path):
     assert project["soundscapy_version"] == soundscapy.__version__
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", project["created_utc"])
     assert json.loads((root / "manifest.json").read_text(encoding="utf-8")) == {
+        "revision": 0,
         "datasets": {},
         "runs": {},
         "angle_sets": [],
@@ -158,10 +159,29 @@ def test_a_project_of_another_format_raises(tmp_path, value, shown):
     assert repr(str(path)) in str(err.value)
 
 
+_LISTS = b'"datasets": {}, "runs": {}, "angle_sets": [], "circumplexes": []'
+
+
 @pytest.mark.parametrize(
     "data",
-    [None, b"{", b'{"datasets": {}, "runs": {}, "angle_sets": []}', b'"\xff"'],
-    ids=["missing", "not-json", "missing-field", "not-utf8"],
+    [
+        None,
+        b"{",
+        b'{"revision": 0, "datasets": {}, "runs": {}, "angle_sets": []}',
+        b'"\xff"',
+        b"{" + _LISTS + b"}",
+        b'{"revision": -1, ' + _LISTS + b"}",
+        b'{"revision": true, ' + _LISTS + b"}",
+    ],
+    ids=[
+        "missing",
+        "not-json",
+        "missing-field",
+        "not-utf8",
+        "no-revision",
+        "negative-revision",
+        "boolean-revision",
+    ],
 )
 def test_a_missing_or_malformed_manifest_raises(tmp_path, data):
     root = init_project(tmp_path / "study")

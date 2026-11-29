@@ -1,7 +1,8 @@
 """The staged transaction: what a commit puts in place, and what a failure leaves untouched.
 
 Also how a change that did not finish is met: the next change puts it back before it reads
-the project, and readers report it until then.
+the project, and readers report it until then; and how a reader that meets a change
+committed while it reads reports it.
 """
 
 from __future__ import annotations
@@ -53,6 +54,8 @@ from tests._helpers import COMPLETE, COMPLETE_B, LABELS, raw_mapping, write_csv
 if TYPE_CHECKING:
     from collections.abc import Callable
     from types import ModuleType
+
+    from soundscapy.tables import Table
 
 _OLD_HASH = "h1-sha256:" + "a" * 64
 _NEW_HASH = "h1-sha256:" + "b" * 64
@@ -148,13 +151,15 @@ def _stage_changes_then_fail(root: Path) -> None:
 
 
 def _assert_changes_committed(root: Path, manifest: Manifest) -> None:
+    """The changes ``_stage_changes`` stages are in place, in one commit after ``manifest``."""
     assert (root / _RUN / "table.csv").read_text(encoding="utf-8") == "new run"
     assert (root / "runs/r2/table.csv").read_text(encoding="utf-8") == "r2"
     assert (root / _DATASET_FILE).read_text(encoding="utf-8") == "new record"
     assert (root / _NEW_CONTEXT).read_text(encoding="utf-8") == "new context"
     assert not (root / _OLD_CONTEXT).exists()
     assert (root / _REGISTERED).read_text(encoding="utf-8") == "registered"
-    assert _manifest(root) == _next(manifest)
+    # One commit: the manifest lists the changes, one revision on from ``manifest``.
+    assert _manifest(root) == _next(manifest).model_copy(update={"revision": manifest.revision + 1})
     assert not (root / ".staging").exists()
 
 
@@ -162,6 +167,16 @@ def test_a_commit_puts_every_staged_change_in_place_and_lists_it(project):
     manifest = _manifest(project)
     _commit_changes(project)
     _assert_changes_committed(project, manifest)
+
+
+def test_a_commit_numbers_its_manifest_one_on_from_the_one_it_replaces(project):
+    # init_project wrote revision 0, and the fixture committed one change.
+    assert _manifest(project).revision == 1
+    with transaction(project) as txn:
+        txn.stage_file(_REGISTERED).write_text("registered", encoding="utf-8")
+        # The caller's manifest may carry any revision: the commit numbers what it writes.
+        txn.commit(_manifest(project).model_copy(update={"revision": 7}))
+    assert _manifest(project).revision == 2
 
 
 def test_an_error_after_staging_leaves_the_project_as_it_was(project):
@@ -362,7 +377,8 @@ def test_a_landed_commit_whose_journal_cannot_be_deleted_returns_keeping_the_cha
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", _journal_locked(Path.unlink))
         _commit_changes(project)
-    assert _manifest(project) == _next(manifest)  # the commit landed
+    landed = _next(manifest).model_copy(update={"revision": manifest.revision + 1})
+    assert _manifest(project) == landed
     [leftover] = (project / ".staging").iterdir()
     assert (leftover / "journal.json").is_file()
     # The manifest is no longer the one the journal recorded, so the next change keeps the
@@ -371,13 +387,11 @@ def test_a_landed_commit_whose_journal_cannot_be_deleted_returns_keeping_the_cha
     _assert_changes_committed(project, manifest)
 
 
-def test_a_change_that_leaves_the_manifest_as_it_was_is_put_back_if_killed_part_way(
-    project, monkeypatch
-):
+def test_a_change_that_only_removes_files_is_put_back_if_killed_part_way(project, monkeypatch):
     before = _snapshot(project)
 
     def remove_both() -> None:
-        # Nothing is staged, and the manifest it writes is the one it replaces.
+        # Nothing is staged: the commit moves the two files aside, then writes the manifest.
         with transaction(project) as txn:
             txn.remove(_DATASET_FILE)
             txn.remove(_OLD_CONTEXT)
@@ -618,13 +632,128 @@ def _commit_while_reading(
     before it reads anything else."""
     real = getattr(module, step)
 
-    def then_committed(*args):
-        read = real(*args)
+    def then_committed(*args, **kwargs):
+        read = real(*args, **kwargs)
         monkeypatch.setattr(module, step, real)  # one change, during one read
         change()
         return read
 
     monkeypatch.setattr(module, step, then_committed)
+
+
+def _read_during_commit(
+    monkeypatch, module: ModuleType, step: str, change: Callable[[], object], *, aside: Path
+) -> None:
+    """Have the reader's next ``step`` in ``module`` run in the middle of ``change``'s commit.
+
+    It runs once the commit has moved ``aside`` out of its place, as by another process,
+    and the commit then finishes before the reader goes on with what the step returned or
+    raised.
+    """
+    real = getattr(module, step)
+
+    def mid_commit(*args, **kwargs):
+        monkeypatch.setattr(module, step, real)  # one change, during one read
+        outcome: list[tuple[object, Exception | None]] = []
+        replace = os.replace
+
+        def then_read(source, destination):
+            replace(source, destination)
+            if os.fspath(source) == os.fspath(aside) and not outcome:
+                try:
+                    outcome.append((real(*args, **kwargs), None))
+                except Exception as err:  # noqa: BLE001  # the reader meets it once the commit is done
+                    outcome.append((None, err))
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(os, "replace", then_read)
+            change()
+        [(read, failure)] = outcome
+        if failure is not None:
+            raise failure
+        return read
+
+    monkeypatch.setattr(module, step, mid_commit)
+
+
+def _assert_changed_while_read(read: Callable[[], object], root: Path) -> None:
+    """``read`` reports a change committed while it read the project, not an edit."""
+    with pytest.raises(ProjectFormatError, match="changed while it was being read") as err:
+        read()
+    assert repr(str(root)) in str(err.value)
+    assert "read it again" in err.value.hint
+    assert not (root / ".staging").exists()  # the change finished
+
+
+@pytest.mark.parametrize("reader", ["context_table", "open_dataset"])
+def test_a_reader_that_meets_its_dataset_record_moved_aside_by_a_change_says_so(
+    study, tmp_path, monkeypatch, reader
+):
+    venice = _table(tmp_path, "venice.csv", _VENICE)
+    add_table(study, "small", "location", venice)
+    paris = _table(tmp_path, "paris.csv", _PARIS)
+    read = {
+        "context_table": lambda: context_table(study, "small", "location"),
+        "open_dataset": lambda: open_dataset(study, "small"),
+    }[reader]
+    overwrite = lambda: add_table(study, "small", "location", paris, overwrite=True)  # noqa: E731
+    # The record is read in the middle of the overwrite, once the old one was moved aside.
+    record = study / "datasets/small/dataset.toml"
+    _read_during_commit(monkeypatch, _project, "read_toml", overwrite, aside=record)
+    _assert_changed_while_read(read, study)
+    assert _cities(study) == ["Paris", "Rome"]
+
+
+@pytest.mark.parametrize("step", ["read_json", "read_parquet"], ids=["sidecar", "table"])
+def test_read_run_that_meets_its_run_moved_aside_by_a_change_says_so(study, monkeypatch, step):
+    survey = open_dataset(study, "small")
+    save_run(study, "kept", survey)
+    first = survey.select([True, False])
+    overwrite = lambda: save_run(study, "kept", first, overwrite=True)  # noqa: E731
+    # The run's folder held the file when the reader looked; it reads it in the middle of the
+    # overwrite, once the old folder was moved aside.
+    _read_during_commit(monkeypatch, _runs, step, overwrite, aside=study / "runs/kept")
+    _assert_changed_while_read(lambda: read_run(study, "kept"), study)
+    assert read_run(study, "kept").frame["ssp_response_id"].tolist() == ["r1"]
+
+
+def test_read_run_that_meets_a_table_of_other_columns_committed_while_it_reads_says_so(
+    study, tmp_path, monkeypatch
+):
+    survey = open_dataset(study, "small")
+    by_city = join_context(survey, _table(tmp_path, "venice.csv", _VENICE), "location")
+    by_weather = join_context(survey, _table(tmp_path, "weather.csv", _WEATHER), "session")
+    save_run(study, "kept", by_city)
+    overwrite = lambda: save_run(study, "kept", by_weather, overwrite=True)  # noqa: E731
+    # The sidecar it read lists the old table's columns; the table it reads is the new one.
+    _commit_while_reading(monkeypatch, _runs, "read_json", overwrite)
+    _assert_changed_while_read(lambda: read_run(study, "kept"), study)
+    assert "weather" in read_run(study, "kept").frame.columns
+
+
+def test_a_reader_that_meets_the_staging_folder_being_deleted_compares_the_manifest(
+    study, monkeypatch
+):
+    survey = open_dataset(study, "small")
+    save_run(study, "kept", survey)
+    first = survey.select([True, False])
+    iterdir = Path.iterdir
+
+    def deleted_as_listed(self):
+        if self.name == ".staging":
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", os.fspath(self))
+        return iterdir(self)
+
+    def overwrite() -> None:
+        save_run(study, "kept", first, overwrite=True)
+        # The reader finds the staging folder there, and the change deletes it as the
+        # reader lists it.
+        (study / ".staging").mkdir()
+        monkeypatch.setattr(Path, "iterdir", deleted_as_listed)
+
+    _commit_while_reading(monkeypatch, _runs, "read_project", overwrite)
+    with pytest.raises(ProjectFormatError, match="changed while it was being read"):
+        read_run(study, "kept")
 
 
 @pytest.mark.parametrize(
@@ -650,11 +779,7 @@ def test_a_reader_that_meets_a_table_committed_while_it_reads_says_so(
     overwrite = lambda: add_table(study, "small", "location", paris, overwrite=True)  # noqa: E731
     _commit_while_reading(monkeypatch, _project, step, overwrite)
     # What it read last is the new change's, so the project is not edited, only changed.
-    with pytest.raises(ProjectFormatError, match="changed while it was being read") as err:
-        read()
-    assert repr(str(study)) in str(err.value)
-    assert "read it again" in err.value.hint
-    assert not (study / ".staging").exists()  # the change finished
+    _assert_changed_while_read(read, study)
     assert _cities(study) == ["Paris", "Rome"]
 
 
@@ -665,40 +790,33 @@ def test_read_run_that_meets_a_run_committed_while_it_reads_says_so(study, monke
     overwrite = lambda: save_run(study, "kept", first, overwrite=True)  # noqa: E731
     _commit_while_reading(monkeypatch, _runs, "read_project", overwrite)
     # The run it reads is the new one, the manifest it read lists the old one's table.
-    with pytest.raises(ProjectFormatError, match="changed while it was being read") as err:
-        read_run(study, "kept")
-    assert repr(str(study)) in str(err.value)
-    assert "read it again" in err.value.hint
+    _assert_changed_while_read(lambda: read_run(study, "kept"), study)
     assert read_run(study, "kept").frame["ssp_response_id"].tolist() == ["r1"]
 
 
-def test_a_landed_overwrite_that_leaves_the_manifest_as_it_was_is_kept_by_the_next_change(
-    study, monkeypatch
-):
+# A run saved again with the same table and other notes: the manifest lists the run by its
+# table's hash, so only its revision tells the two manifests apart.
+
+
+def _saved_again(study: Path) -> tuple[Table, Table]:
+    """Save the status as the run ``kept``; return it, and the same table with other notes."""
     status = read_run(study, "small-status")
     save_run(study, "kept", status)
+    return status, dataclasses.replace(status, notes=("saved again",))
+
+
+def test_a_run_saved_again_with_the_same_table_writes_the_manifest_one_revision_on(study):
+    _, renoted = _saved_again(study)
     manifest = read_project(study)
-    # The same table under other notes: the manifest, which lists the table's hash, is
-    # the same before and after.
-    renoted = dataclasses.replace(status, notes=("saved again",))
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", _journal_locked(Path.unlink))
-        save_run(study, "kept", renoted, overwrite=True)
-    assert read_project(study) == manifest
-    [leftover] = (study / ".staging").iterdir()
-    assert (leftover / "journal.json").is_file()
+    assert manifest.revision == 2  # created, then the dataset added and the run saved
+    save_run(study, "kept", renoted, overwrite=True)
+    assert read_project(study) == manifest.model_copy(update={"revision": 3})
     assert read_run(study, "kept").notes == ("saved again",)
-    # The commit landed, though the manifest cannot show it: the next change keeps it.
-    save_run(study, "other", status)
-    assert read_run(study, "kept").notes == ("saved again",)
-    assert not (study / ".staging").exists()
 
 
-def test_an_overwrite_that_leaves_the_manifest_as_it_was_does_not_write_it(study, monkeypatch):
-    status = read_run(study, "small-status")
-    save_run(study, "kept", status)
+def test_a_run_saved_again_with_the_same_table_commits_only_with_its_manifest(study, monkeypatch):
+    status, renoted = _saved_again(study)
     listed = (study / "manifest.json").read_bytes()
-    renoted = dataclasses.replace(status, notes=("saved again",))
     replace = os.replace
     manifest_path = os.fspath(study / "manifest.json")
 
@@ -709,23 +827,52 @@ def test_an_overwrite_that_leaves_the_manifest_as_it_was_does_not_write_it(study
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "replace", disk_full_at_the_manifest)
-        # Its last move is its commit: the manifest, which it would write unchanged, is
-        # left alone, so a failure to write it cannot stop the change.
-        save_run(study, "kept", renoted, overwrite=True)
+        # Replacing the manifest is the commit: when it fails, the old run is put back.
+        with pytest.raises(OSError, match="No space left"):
+            save_run(study, "kept", renoted, overwrite=True)
     assert (study / "manifest.json").read_bytes() == listed
+    assert read_run(study, "kept").notes == status.notes
+    assert not (study / ".staging").exists()
+
+
+def test_a_run_saved_again_with_the_same_table_is_kept_by_the_next_change_if_its_journal_stays(
+    study, monkeypatch
+):
+    status, renoted = _saved_again(study)
+    manifest = read_project(study)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", _journal_locked(Path.unlink))
+        save_run(study, "kept", renoted, overwrite=True)
+    [leftover] = (study / ".staging").iterdir()
+    assert (leftover / "journal.json").is_file()
+    # The manifest is one revision on, no longer the one the journal recorded: the commit
+    # landed, so the next change keeps it.
+    assert read_project(study) == manifest.model_copy(update={"revision": manifest.revision + 1})
+    save_run(study, "other", status)
     assert read_run(study, "kept").notes == ("saved again",)
     assert not (study / ".staging").exists()
 
 
-def test_an_overwrite_that_leaves_the_manifest_as_it_was_is_put_back_if_killed_part_way(study):
-    status = read_run(study, "small-status")
-    save_run(study, "kept", status)
-    renoted = dataclasses.replace(status, notes=("saved again",))
+def test_a_run_saved_again_with_the_same_table_is_put_back_if_killed_part_way(study):
+    status, renoted = _saved_again(study)
+    manifest = read_project(study)
     # The old run was moved aside and the new one never came in.
     _interrupted(study, lambda: save_run(study, "kept", renoted, overwrite=True), at="runs/kept")
-    save_run(study, "other", status)
+    read_project_for_change(study)
+    # Settling puts the old run back and leaves the manifest as it was.
+    assert read_project(study) == manifest
     assert read_run(study, "kept").notes == status.notes
     assert not (study / ".staging").exists()
+
+
+def test_read_run_that_meets_a_run_saved_again_with_the_same_table_says_so(study, monkeypatch):
+    _, renoted = _saved_again(study)
+    overwrite = lambda: save_run(study, "kept", renoted, overwrite=True)  # noqa: E731
+    # The reader looks for the run's sidecar once the old folder was moved aside, and finds
+    # none; the change has finished when it checks the manifest.
+    _read_during_commit(monkeypatch, _runs, "_saved", overwrite, aside=study / "runs/kept")
+    _assert_changed_while_read(lambda: read_run(study, "kept"), study)
+    assert read_run(study, "kept").notes == ("saved again",)
 
 
 def test_a_table_interrupted_for_one_level_is_put_back_before_another_level_is_added(

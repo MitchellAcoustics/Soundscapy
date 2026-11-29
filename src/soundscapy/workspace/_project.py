@@ -158,7 +158,7 @@ def init_project(path: str | os.PathLike[str]) -> Path:
       it was created (UTC) and the soundscapy version that created it;
     - ``settings.toml``, the project's settings, which you may edit: it extends the
       ``sal-2026`` profile, pinned to its current version, with no overrides;
-    - ``manifest.json``, the list of what the project holds, empty;
+    - ``manifest.json``, the list of what the project holds, empty and at revision 0;
     - ``.gitattributes``, which keeps git from changing the line ends of the files the
       project checks against their hashes, should you keep the project in git;
     - the empty folders ``angle_sets``, ``circumplexes``, ``datasets``, ``figures`` and
@@ -201,7 +201,8 @@ def init_project(path: str | os.PathLike[str]) -> Path:
         (root / folder).mkdir()
     with replacing(root / SETTINGS_FILE) as temp:
         save_settings(temp, extends=DEFAULT_PROFILE, overrides={})
-    write_manifest(root, Manifest(datasets={}, runs={}, angle_sets=(), circumplexes=()))
+    empty = Manifest(revision=0, datasets={}, runs={}, angle_sets=(), circumplexes=())
+    write_manifest(root, empty)
     write_text(root / GITATTRIBUTES, _gitattributes())
     # The project file goes last, so a folder whose creation failed part-way is not a project.
     created = dt.datetime.now(dt.UTC).replace(microsecond=0)
@@ -278,8 +279,9 @@ def add_dataset(
     ------
     ProjectFormatError
         If ``project`` is not a project, or ``name`` is longer than 57 characters or breaks
-        the name rule. Also if another process commits a change to the project at the same
-        time, since one process writes to a project at a time.
+        the name rule. Also if the registered circumplex file the mapping names is missing
+        (the message names it), or if another process commits a change to the project at
+        the same time, since one process writes to a project at a time.
     ProjectEntryExistsError
         If the project holds a dataset of that name, or registers the circumplex the
         mapping names under a label this soundscapy also ships.
@@ -391,13 +393,14 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
     Raises
     ------
     ProjectFormatError
-        If ``project`` is not a project; if the dataset's ``dataset.toml`` or raw file is
-        missing, or ``dataset.toml`` is not a valid record (the message names the file); or
-        if ``dataset.toml`` is missing or does not match the manifest because of a change to
-        the project: one that has not finished (the message names the staging folder
-        holding its journal, and the hint says the project's next change puts the project
-        back as its manifest lists it), or one another process committed while the dataset
-        was read (the hint says to read it again).
+        If ``project`` is not a project; if the dataset's ``dataset.toml`` or raw file, or
+        the registered circumplex file its mapping names, is missing, or ``dataset.toml`` is
+        not a valid record (the message names the file); or if ``dataset.toml`` is missing
+        or does not match the manifest because of a change to the project: one that has not
+        finished (the message names the staging folder holding its journal, and the hint
+        says the project's next change puts the project back as its manifest lists it), or
+        one another process committed while the dataset was read (the hint says to read it
+        again).
     DataReferenceError
         If the project holds no dataset of that name; the message lists the datasets.
     DataIntegrityError
@@ -473,9 +476,10 @@ def add_table(
     Raises
     ------
     ProjectFormatError
-        If ``project`` is not a project, or the dataset's ``dataset.toml`` is missing or not
-        a valid record. Also if another process commits a change to the project at the same
-        time, since one process writes to a project at a time.
+        If ``project`` is not a project; if the dataset's ``dataset.toml`` is missing or not
+        a valid record; or if the registered circumplex file the mapping names is missing
+        (the message names the file). Also if another process commits a change to the
+        project at the same time, since one process writes to a project at a time.
     SettingsError
         If ``level`` is neither ``"location"`` nor ``"session"``.
     DataReferenceError
@@ -996,17 +1000,21 @@ def _listed_record(root: Path, manifest: Manifest, dataset: str) -> DatasetRecor
 
     The record must give the raw file the hash the manifest lists, and hold the context
     tables the manifest lists, each with its listed hash: a reader trusts only the manifest.
-    A record that is missing or disagrees because of a change, one that did not finish or
-    one committed while it was read, raises ``ProjectFormatError`` (``check_not_changing``);
-    otherwise the record was edited (``DataIntegrityError``, naming it and both hashes).
+    A record that is missing, unreadable or disagrees because of a change, one that did not
+    finish or one committed while it was read, raises ``ProjectFormatError``
+    (``check_not_changing``); otherwise a missing or malformed record raises
+    ``ProjectFormatError`` naming it, and one that disagrees was edited
+    (``DataIntegrityError``, naming it and both hashes).
     """
     path = root / dataset_file(dataset)
     what = f"dataset record {os.fspath(path)!r}"
-    if not path.is_file():
-        msg = f"{what} is missing: the project lacks a file its manifest lists"
-        check_not_changing(root, manifest, found=msg)
-        raise ProjectFormatError(msg, hint="restore the file from a copy of the project")
-    record = read_toml(path, DatasetRecord, what=what)
+    try:
+        record = read_toml(path, DatasetRecord, what=what)
+    except ProjectFormatError as err:
+        # A change moves the record aside before it moves the new one in, so a reader can
+        # find it missing while the change has not finished, or as it commits.
+        check_not_changing(root, manifest, found=str(err))
+        raise
     entry = manifest.datasets[dataset]
     tables = {level: table.hash for level, table in record.context.items()}
     compared: list[tuple[str, str | None, str | None]] = [

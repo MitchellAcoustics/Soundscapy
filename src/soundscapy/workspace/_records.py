@@ -186,11 +186,18 @@ class RegisteredFile(FrozenModel):
 class Manifest(FrozenModel):
     """The manifest, ``manifest.json``: everything a project holds.
 
-    The manifest is written last by every change to a project, so it is the commit point:
-    a file or folder it does not list is not part of the project.
+    Every change to a project is committed by replacing the manifest, once each file the
+    change moves is in place, with one that lists the project as the change leaves it, its
+    revision one more. Replacing it is the commit point: a file or folder the manifest does
+    not list is not part of the project.
 
     Attributes
     ----------
+    revision : int
+        How many changes have been committed to the project since it was created: 0 in a
+        new project. Each commit adds one, so its manifest differs from the one it replaces
+        even when it lists the same files and hashes, as when a run is saved again with the
+        same table and other notes.
     datasets : dict of str to DatasetEntry
         Each dataset's name, mapped to its entry.
     runs : dict of str to RunEntry
@@ -201,6 +208,7 @@ class Manifest(FrozenModel):
         The registered circumplex files.
     """
 
+    revision: StrictInt = Field(ge=0)
     datasets: dict[StrictStr, DatasetEntry]
     runs: dict[StrictStr, RunEntry]
     angle_sets: tuple[RegisteredFile, ...]

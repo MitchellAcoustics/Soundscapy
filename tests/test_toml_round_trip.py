@@ -252,6 +252,7 @@ MODELS: list[FrozenModel] = [
     RunEntry(frame_hash="h1-sha256:" + "1" * 64),
     RegisteredFile(name="indoor-test", version="1", hash="h1-sha256:" + "2" * 64),
     Manifest(
+        revision=12,
         datasets={
             "isd": DatasetEntry(
                 raw_hash="h1-sha256:" + "3" * 64,

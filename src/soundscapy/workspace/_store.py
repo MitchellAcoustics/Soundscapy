@@ -2,32 +2,30 @@
 
 Every change to a project is first written into a fresh folder under ``.staging/``.
 Committing writes a journal into that folder: what it moves into the project, what it
-moves out of the way, the folders it creates, the hash of the manifest it replaces and the
-hash of the one it writes. It then moves whatever each staged file or folder replaces (or
-each removed file) into the staging folder, moves the staged ones into place, and replaces
-``manifest.json``. That last ``os.replace`` is the commit: a failure before it moves
-everything back, so the project is left as it was. A change whose manifest is the one it
-replaces, such as a run saved again with the same table, leaves ``manifest.json`` alone,
-and its last move is its commit. The staging folder, with the replaced files in it, is
-deleted only once nothing is left to put back.
+moves out of the way, the folders it creates and the hash of the manifest it replaces. It
+then moves whatever each staged file or folder replaces (or each removed file) into the
+staging folder, moves the staged ones into place, and replaces ``manifest.json`` with the
+new manifest, its revision one more than the replaced one's, so that every commit changes
+the manifest's bytes. That last ``os.replace`` is the commit: a failure before it moves
+everything back, so the project is left as it was. The staging folder, with the replaced
+files in it, is deleted only once nothing is left to put back.
 
 A process killed mid-commit leaves its staging folder with its journal. The next change
 settles it before it reads anything else of the project (``read_project_for_change``). The
-commit landed if the manifest no longer has the hash the journal recorded, or, for a change
-that leaves the manifest as it was, once every move is done; then the old copies are
-deleted. Otherwise what was moved in goes back out and the old copies go back in. A staging
-folder without a journal moved nothing, and is deleted. Settling never changes the
-manifest; it puts the project back as its manifest lists it. A commit refuses to start
-while another staging folder holds a journal, since one process writes to a project at a
-time.
+commit landed if and only if the manifest no longer has the hash the journal recorded; then
+the old copies are deleted. Otherwise what was moved in goes back out and the old copies go
+back in. A staging folder without a journal moved nothing, and is deleted. Settling never
+changes the manifest; it puts the project back as its manifest lists it. A commit refuses
+to start while another staging folder holds a journal, since one process writes to a
+project at a time.
 
 Readers never settle, since a reader may run while another process commits. They trust
 only what the manifest lists, and check a file that records hashes of its own, such as a
-dataset's ``dataset.toml``, against it. A disagreement, or a listed file that is missing,
-is not reported as an edit when it comes from a change (``check_not_changing``): one that
-did not finish, its journal waiting in ``.staging/``, or one another process committed
-while the reader read. A file or folder the manifest does not list is ignored by readers
-and replaced by the next change of that name.
+dataset's ``dataset.toml``, against it. A disagreement, or a listed file that is missing
+or replaced while it is read, is not reported as an edit when it comes from a change
+(``check_not_changing``): one that did not finish, its journal waiting in ``.staging/``, or
+one another process committed while the reader read. A file or folder the manifest does
+not list is ignored by readers and replaced by the next change of that name.
 """
 
 from __future__ import annotations
@@ -38,7 +36,7 @@ import os
 import secrets
 import shutil
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final
 
 from soundscapy._model import M, from_toml, parse_toml, validate
 from soundscapy.errors import OutputFileLockedError, ProjectFormatError
@@ -165,6 +163,8 @@ def interrupted_change(root: Path) -> Path | None:
 
     A staging folder holding a journal belongs to a change that began its commit and has
     not finished it: one a killed process left, or one another process is committing now.
+    A change that finishes deletes its staging folder, and ``.staging`` with it once it is
+    empty; one deleted as it is looked at holds no journal.
 
     Parameters
     ----------
@@ -176,10 +176,12 @@ def interrupted_change(root: Path) -> Path | None:
     pathlib.Path or None
         The first such folder, by name; ``None`` when there is none.
     """
-    staging = root / STAGING
-    if not staging.is_dir():
+    try:
+        folders = sorted((root / STAGING).iterdir())
+    except (FileNotFoundError, NotADirectoryError):  # none, or the last change just deleted it
         return None
-    journaled = (folder for folder in sorted(staging.iterdir()) if (folder / _JOURNAL).is_file())
+    # is_file is False for a folder deleted since it was listed.
+    journaled = (folder for folder in folders if (folder / _JOURNAL).is_file())
     return next(journaled, None)
 
 
@@ -187,10 +189,11 @@ def check_not_changing(root: Path, manifest: Manifest, *, found: str) -> None:
     """Raise ``ProjectFormatError`` if what a reader found comes from a change, not an edit.
 
     A reader calls it when a file disagrees with the manifest it read, or a file that
-    manifest lists is missing, before it reports that as an edit. While a change has not
-    finished, its files can be in place, or the old ones moved aside, while the manifest
-    still lists the old ones; and a reader that read the manifest before another process
-    committed a change goes on to read that change's files.
+    manifest lists is missing or cannot be read as it was written, before it reports that
+    as an edit. While a change has not finished, its files can be in place, or the old ones
+    moved aside, while the manifest still lists the old ones; and a reader that read the
+    manifest before another process committed a change goes on to read that change's files,
+    or finds a file the change moved as the reader read it.
 
     Parameters
     ----------
@@ -240,7 +243,7 @@ def read_json(path: Path, model: type[M], *, what: str) -> M:
     Parameters
     ----------
     path : pathlib.Path
-        The file, which must exist.
+        The file.
     model : type[FrozenModel]
         The model its contents validate into.
     what : str
@@ -255,7 +258,8 @@ def read_json(path: Path, model: type[M], *, what: str) -> M:
     Raises
     ------
     ProjectFormatError
-        If the file is not UTF-8 text, not valid JSON, or not a valid ``model``.
+        If the file is missing (the message says the project lacks a file its manifest
+        lists), not UTF-8 text, not valid JSON, or not a valid ``model``.
     """
     text = _text(path, what)
     try:
@@ -272,7 +276,7 @@ def read_toml(path: Path, model: type[M], *, what: str) -> M:
     Parameters
     ----------
     path : pathlib.Path
-        The file, which must exist.
+        The file.
     model : type[FrozenModel]
         The model its contents validate into.
     what : str
@@ -287,15 +291,26 @@ def read_toml(path: Path, model: type[M], *, what: str) -> M:
     Raises
     ------
     ProjectFormatError
-        If the file is not UTF-8 text, not valid TOML, or not a valid ``model``.
+        If the file is missing (the message says the project lacks a file its manifest
+        lists), not UTF-8 text, not valid TOML, or not a valid ``model``.
     """
     return from_toml(model, _text(path, what), error=ProjectFormatError, context=what)
 
 
 def _text(path: Path, what: str) -> str:
-    """Return a project file's text, raising ``ProjectFormatError`` if it is not UTF-8."""
+    """Return a project file's text; ``ProjectFormatError`` if it is missing or not UTF-8.
+
+    A missing file is reported as one the manifest lists, as ``read_checked`` reports it,
+    so a reader that meets a file a change moved hands ``check_not_changing`` a
+    ``ProjectFormatError``, never an ``OSError``.
+    """
     try:
-        return path.read_bytes().decode("utf-8")
+        data = path.read_bytes()
+    except FileNotFoundError as err:
+        msg = f"{what} is missing: the project lacks a file its manifest lists"
+        raise ProjectFormatError(msg, hint="restore the file from a copy of the project") from err
+    try:
+        return data.decode("utf-8")
     except UnicodeDecodeError as err:
         msg = f"{what} is not UTF-8 text: {err}"
         raise ProjectFormatError(msg) from err
@@ -508,20 +523,21 @@ class Transaction:
         the project. A journal of the moves to come is then written into this change's
         staging folder. Each file or folder being replaced or removed is moved into the
         staging folder; then each staged one is moved to its place; then ``manifest.json``
-        is replaced, unless ``manifest`` is the one it holds, byte for byte, when the last
-        move is the commit. If any step fails, every step already done is undone, so the
-        project's files and manifest are as they were, and the error is raised.
+        is replaced by ``manifest``, its revision one more than the replaced manifest's:
+        the commit. If any step fails, every step already done is undone, so the project's
+        files and manifest are as they were, and the error is raised.
 
         Parameters
         ----------
         manifest : Manifest
-            The manifest listing the project as it is after this change.
+            The manifest listing the project as it is after this change. Its ``revision``
+            is not used: the commit numbers the manifest it writes.
 
         Raises
         ------
         ProjectFormatError
             If another staging folder holds a journal; the message names it, and nothing of
-            this change has moved.
+            this change has moved. Also if ``manifest.json`` is missing or not a manifest.
         OutputFileLockedError
             If a file or folder cannot be moved, or the manifest replaced, because of its
             permissions, as when a file in it is open in Excel on Windows; the message names
@@ -547,11 +563,12 @@ class Transaction:
         created = dict.fromkeys(
             folder for relpath in self._staged for folder in _missing_folders(root, relpath)
         )
-        text = json_text(manifest)
+        # One revision on, so the manifest this commit writes differs from the one it
+        # replaces even when both list the same files: that is how settling tells it landed.
+        revision = _manifest(root).revision + 1
+        text = json_text(manifest.model_copy(update={"revision": revision}))
         journal = {
             "manifest_hash": _manifest_hash(root),
-            # The bytes write_text writes: UTF-8, and the text's line ends are LF already.
-            "next_manifest_hash": hash_bytes(text.encode("utf-8")),
             "moved_in": [str(relpath) for relpath in self._staged],
             "moved_aside": [str(relpath) for relpath in moved_aside],
             "created": [str(folder) for folder in created],
@@ -566,8 +583,7 @@ class Transaction:
                 (root / folder).mkdir()
             for relpath in self._staged:
                 _move(self._new / relpath, root / relpath, named=root / relpath)
-            if journal["next_manifest_hash"] != journal["manifest_hash"]:
-                write_text(root / MANIFEST_FILE, text)
+            write_text(root / MANIFEST_FILE, text)
         except BaseException as err:
             undo_failed: OutputFileLockedError | None = None
             try:
@@ -622,10 +638,12 @@ def transaction(root: Path) -> Generator[Transaction, None, None]:
 def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> None:
     """Undo the commit that ``folder``'s journal describes unless it landed; drop the journal.
 
-    Unless the commit landed (``_landed``), each staged file or folder that reached the
-    project goes back into the staging folder, each folder the commit created is removed,
-    and each old copy goes back to its place, every step tried even when one fails. A
-    commit that landed needs nothing moved.
+    The commit landed if and only if the manifest no longer has the hash the journal
+    recorded, since every commit writes a manifest one revision on, and settling writes
+    none. Unless it landed, each staged file or folder that reached the project goes
+    back into the staging folder, each folder the commit created is removed, and each old
+    copy goes back to its place, every step tried even when one fails. A commit that landed
+    needs nothing moved.
 
     Raises
     ------
@@ -636,7 +654,7 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
     """
     journal_path = folder / _JOURNAL
     journal = json.loads(journal_path.read_text(encoding="utf-8"))
-    if not _landed(root, folder, journal):
+    if _manifest_hash(root) == journal["manifest_hash"]:
         new, old = folder / "new", folder / "old"
         moved_aside = [PurePosixPath(relpath) for relpath in journal["moved_aside"]]
         failures: list[OSError] = []
@@ -667,26 +685,6 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
             first = failures[0] if cause is None else cause
             raise OutputFileLockedError(msg, hint=hint) from first
     journal_path.unlink()
-
-
-def _landed(root: Path, folder: Path, journal: dict[str, Any]) -> bool:
-    """Whether the commit that ``folder``'s journal describes landed.
-
-    It landed once the manifest no longer has the hash the journal recorded. A change whose
-    manifest is the one it replaces leaves the manifest alone, so it landed once its last
-    move is done: every staged file or folder has left the staging folder for its place, and
-    every one it replaced or removed is in the staging folder. A commit stopped by a failed
-    move leaves something out of place, and undoing it only moves things back, so neither
-    looks landed.
-    """
-    replaced = journal["manifest_hash"]
-    if _manifest_hash(root) != replaced:
-        return True
-    if journal["next_manifest_hash"] != replaced:
-        return False
-    new, old = folder / "new", folder / "old"
-    placed = not any((new / relpath).exists() for relpath in journal["moved_in"])
-    return placed and all((old / relpath).exists() for relpath in journal["moved_aside"])
 
 
 def _manifest_hash(root: Path) -> str:

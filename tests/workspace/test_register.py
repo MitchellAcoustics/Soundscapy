@@ -427,6 +427,43 @@ def test_an_edited_registered_circumplex_stops_open_dataset(root):
     assert "register_circumplex" in err.value.hint
 
 
+def _sites(folder: Path) -> Path:
+    path = folder / "sites.csv"
+    path.write_bytes(b"site,room\nA,library\n")
+    return path
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda root, _folder: open_dataset(root, "indoor"), id="open_dataset"),
+        pytest.param(
+            lambda root, _folder: add_dataset(
+                root, "again", INDOOR / "survey.csv", INDOOR / "mapping.toml"
+            ),
+            id="add_dataset",
+        ),
+        pytest.param(
+            lambda root, folder: add_table(root, "indoor", "location", _sites(folder)),
+            id="add_table",
+        ),
+    ],
+)
+def test_a_missing_registered_circumplex_the_mapping_names_is_reported_naming_it(
+    root, tmp_path, call
+):
+    register_circumplex(root, INDOOR_FILE)
+    _add_indoor(root)
+    stored = root / "circumplexes" / "indoor-test" / "1.toml"
+    stored.unlink()
+    before = project_files(root)
+    # Not a mapping error: the mapping is valid, and the project lacks a file it lists.
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(stored)))) as err:
+        call(root, tmp_path)
+    assert "manifest lists" in str(err.value)
+    assert project_files(root) == before
+
+
 def test_an_edited_angle_set_is_checked_only_when_a_projection_names_it(root):
     register_angle_set(root, SYNTHETIC_FILE)
     _add_tiers(root)

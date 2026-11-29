@@ -22,6 +22,7 @@ from soundscapy.distribution.coordinates import Coordinates
 from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
+    FileFormatError,
     ProjectFormatError,
     RunExistsError,
 )
@@ -212,11 +213,12 @@ def read_run(project: str | os.PathLike[str], name: str) -> Table:
         If ``project`` is not a project; if the run's folder does not hold exactly one
         sidecar, or its parquet file is missing (the message names it); if the sidecar is
         not UTF-8 JSON describing the table, or its settings do not validate; or if the
-        run's files are missing, or its table's hash is not the one its sidecar and the
-        manifest record, because of a change to the project: one that has not finished
-        (the message names the staging folder holding its journal, and the hint says the
-        project's next change puts the project back as its manifest lists it), or one
-        another process committed while the run was read (the hint says to read it again).
+        run's files are missing, or its table's hash or columns are not the ones its sidecar
+        and the manifest record, because of a change to the project: one that has not
+        finished (the message names the staging folder holding its journal, and the hint
+        says the project's next change puts the project back as its manifest lists it), or
+        one another process committed while the run was read (the hint says to read it
+        again).
     DataReferenceError
         If the manifest lists no run of that name (the message lists the runs), or the
         sidecar names an operation with no settings model.
@@ -224,8 +226,9 @@ def read_run(project: str | os.PathLike[str], name: str) -> Table:
         Otherwise, if the table's hash is not the one its sidecar and the manifest record;
         the message names the file and both hashes.
     FileFormatError
-        If the parquet file was changed or damaged so that it is no parquet file pyarrow
-        can read, or its columns are not those its sidecar lists; the message names it.
+        Otherwise, if the parquet file was changed or damaged so that it is no parquet file
+        pyarrow can read, or its columns are not those its sidecar lists; the message names
+        it.
 
     References
     ----------
@@ -462,10 +465,11 @@ def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
     run = listed_name(root, name, manifest.runs, what="run")
     try:
         sidecar, frame = _saved(root, run, manifest.runs[run].frame_hash)
-    except (ProjectFormatError, DataIntegrityError) as err:
+    except (ProjectFormatError, DataIntegrityError, FileFormatError) as err:
         # A change moves a run's folder whole: one that did not finish can leave it aside,
-        # or the new one in while the manifest lists the old one's table, and one committed
-        # after the manifest was read can replace it.
+        # or the new one in while the manifest lists the old one's table; one committed
+        # while the run is read can move it as a file is read, or replace the table, with
+        # other columns, after its sidecar was read.
         check_not_changing(root, manifest, found=str(err))
         raise
     return run, sidecar, frame
@@ -483,10 +487,11 @@ def _saved(root: Path, run: str, listed: str) -> tuple[RunSidecar, pd.DataFrame]
     sidecar_path = root / run_file(run, kinds[0], ".json")
     sidecar = read_json(sidecar_path, RunSidecar, what=f"sidecar {os.fspath(sidecar_path)!r}")
     table_path = root / run_file(run, kinds[0], ".parquet")
-    if not table_path.is_file():
+    try:
+        frame = read_parquet(table_path, sidecar.columns)
+    except FileNotFoundError as err:
         msg = f"the table {os.fspath(table_path)!r} of run {run!r} is missing"
-        raise ProjectFormatError(msg, hint=_CHANGED_HINT)
-    frame = read_parquet(table_path, sidecar.columns)
+        raise ProjectFormatError(msg, hint=_CHANGED_HINT) from err
     actual = frame_hash(frame)
     what = f"table {os.fspath(table_path)!r} of run {run!r}"
     check_digest(actual, sidecar.frame_hash, what=what, source="its sidecar", hint=_CHANGED_HINT)

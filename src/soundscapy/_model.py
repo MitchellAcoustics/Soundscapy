@@ -20,6 +20,7 @@ from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
     MappingError,
+    ProjectFormatError,
     SettingsError,
     SoundscapyError,
 )
@@ -280,8 +281,10 @@ def validate(
 
 
 # Errors a validator can raise that are not about the validated data's shape: they reach
-# the caller as raised, not as a field error of the model.
-_PASSTHROUGH: Final = (DataIntegrityError, DataReferenceError, MappingError)
+# the caller as raised, not as a field error of the model. A mapping validated in a project
+# reads the registered circumplex it names, which may have changed or gone missing
+# (DataIntegrityError, ProjectFormatError).
+_PASSTHROUGH: Final = (DataIntegrityError, DataReferenceError, MappingError, ProjectFormatError)
 
 
 def _passthrough_error(err: ValidationError) -> SoundscapyError | None:

@@ -6,7 +6,7 @@ import math
 from typing import Literal
 
 import pytest
-from pydantic import StrictFloat, ValidationError
+from pydantic import StrictFloat, StrictStr, ValidationError, field_validator
 
 from soundscapy import _model
 from soundscapy._model import (
@@ -22,7 +22,7 @@ from soundscapy._model import (
     settings_layer,
     to_toml,
 )
-from soundscapy.errors import SettingsError
+from soundscapy.errors import MappingError, ProjectFormatError, SettingsError
 
 
 class _Box(FrozenModel):
@@ -145,6 +145,25 @@ def test_from_toml_syntax_error_raises_settings_error():
 def test_from_toml_unknown_key_raises_settings_error():
     with pytest.raises(SettingsError, match="extra"):
         from_toml(_Box, "extra = 1.0\n")
+
+
+class _Lookup(FrozenModel):
+    """A model whose validator reads a project file, as a mapping's instrument lookup does."""
+
+    name: StrictStr
+
+    @field_validator("name")
+    @classmethod
+    def _read(cls, name: str) -> str:
+        msg = f"registered file {name!r} is missing: the project lacks a file its manifest lists"
+        raise ProjectFormatError(msg)
+
+
+def test_a_project_format_error_from_a_validator_reaches_the_caller_as_raised():
+    with pytest.raises(ProjectFormatError, match="'x' is missing") as err:
+        _model.validate(_Lookup, {"name": "x"}, error=MappingError, context="invalid mapping")
+    assert not isinstance(err.value, MappingError)
+    assert "invalid mapping" not in str(err.value)
 
 
 def test_citation_defaults_and_strictness():
