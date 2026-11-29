@@ -513,6 +513,30 @@ def test_a_put_back_whose_journal_stays_is_not_reported_later_as_landed(project,
     assert_put_back(project, before, manifest)
 
 
+def test_an_interrupt_once_the_manifest_is_replaced_notes_that_the_commit_landed(
+    project, monkeypatch
+):
+    manifest = _manifest(project)
+    replace = os.replace
+    manifest_path = os.fspath(project / "manifest.json")
+
+    def interrupted_after_the_manifest(source, destination):
+        replace(source, destination)
+        if os.fspath(destination) == manifest_path:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupted_after_the_manifest)
+        patch.setattr(Path, "unlink", _journal_locked(Path.unlink))
+        with pytest.raises(KeyboardInterrupt) as err:
+            _commit_changes(project)
+    # The commit that stopped is the one settled, so the note can say it landed.
+    [note] = err.value.__notes__
+    assert "(its commit landed)" in note
+    read_project_for_change(project)
+    _assert_changes_committed(project, manifest)
+
+
 def test_a_journal_another_process_deleted_first_counts_as_deleted(project, monkeypatch):
     before = project_files(project)
     manifest = _manifest(project)
