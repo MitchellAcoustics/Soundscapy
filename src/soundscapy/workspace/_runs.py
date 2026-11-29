@@ -61,9 +61,9 @@ _KINDS: Final[tuple[ResultKind, ...]] = get_args(ResultKind)
 # operation run() runs, and a run stays listed, so saving it again needs overwrite=True.
 _CHANGED_HINT: Final = (
     "the run's files were changed after it was saved; restore them from a copy of the "
-    "project, or save the result again with save_run(..., overwrite=True), which replaces "
-    "the run whole (for a dataset's status run, the survey open_dataset returns; a run that "
-    "run() made, run(..., overwrite=True) makes and saves again)"
+    "project, or save the result again, which replaces the run whole: "
+    "run(..., overwrite=True) for a run that run() made, or save_run(..., overwrite=True) "
+    "with the survey open_dataset returns for a dataset's status run"
 )
 
 
