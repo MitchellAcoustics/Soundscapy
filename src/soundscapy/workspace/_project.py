@@ -15,6 +15,7 @@ import dataclasses
 import datetime as dt
 import importlib.metadata
 import os
+import unicodedata
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -49,10 +50,12 @@ from soundscapy.workspace._layout import (
     FOLDERS,
     FROZEN_FOLDERS,
     GITATTRIBUTES,
+    MANIFEST_FILE,
     MAX_NAME_LENGTH,
     OS_METADATA_FILES,
     PROJECT_FILE,
     SETTINGS_FILE,
+    STAGING,
     already_holds,
     check_name,
     context_file,
@@ -113,6 +116,17 @@ _FILE_NAME_HINT: Final = (
     "with '-' in place of ':', then add it again"
 )
 _CHANGED_HINT: Final = "add it again once no other program is writing to it"
+# What puts a stored file right, when it is missing or its bytes changed. A dataset's name
+# stays taken, so its raw file cannot be added again under it.
+_RAW_HINT: Final = (
+    "no program may change a project's raw files: restore the file from a copy of the "
+    "project; the dataset cannot be added again under its name, but its export can be added "
+    "under another name"
+)
+_TABLE_HINT: Final = (
+    "restore the file from a copy of the project, or add the table again with "
+    "add_table(..., overwrite=True)"
+)
 # Inside a project no read takes settings keywords: on_scale_violation comes from settings.toml.
 _SCALE_HINT: Final = (
     "add a missing_values code for a value that means no answer, or set coding.offset to "
@@ -161,7 +175,10 @@ def init_project(path: str | os.PathLike[str]) -> Path:
       ``sal-2026`` profile, pinned to its current version, with no overrides;
     - ``manifest.json``, the list of what the project holds, empty and at revision 0;
     - ``.gitattributes``, which keeps git from changing the line ends of the files the
-      project checks against their hashes, should you keep the project in git;
+      project compares with the hashes of their bytes, should you keep the project in
+      git: everything under ``angle_sets``, ``circumplexes``, ``datasets`` and ``runs``,
+      ``manifest.json``, and everything under ``.staging``, where a change that did not
+      finish keeps the files its next change puts back;
     - the empty folders ``angle_sets``, ``circumplexes``, ``datasets``, ``figures`` and
       ``runs``.
 
@@ -217,11 +234,19 @@ def init_project(path: str | os.PathLike[str]) -> Path:
 
 
 def _gitattributes() -> str:
-    """Return the ``.gitattributes`` text that turns off line-end conversion where it matters."""
+    """Return the ``.gitattributes`` text that turns off line-end conversion where it matters.
+
+    The frozen folders' files are checked against the hashes of their bytes. Settling a
+    change that did not finish decides whether its commit landed by the hash of
+    ``manifest.json``'s bytes, and puts back the copies kept under ``.staging``, which are
+    then checked; so git must not convert those either.
+    """
     lines = [
-        "# Written by soundscapy. The project checks these files against the hashes of their",
+        "# Written by soundscapy. The project compares these files with the hashes of their",
         "# bytes, so git must not convert their line ends.",
         *(f"{folder}/** -text" for folder in FROZEN_FOLDERS),
+        f"{MANIFEST_FILE} -text",
+        f"{STAGING}/** -text",
     ]
     return "\n".join(lines) + "\n"
 
@@ -239,7 +264,9 @@ def add_dataset(
     The export is read as ``read_survey()`` reads it, under the project's ``settings.toml``
     as it now stands: its ``[import]`` section ranks just above the profile's, and its
     ``extends`` is the profile. Only then is anything written, in one change to the
-    project: ``datasets/<name>/raw/<file name>``, a byte-for-byte copy of the export;
+    project: ``datasets/<name>/raw/<file name>``, a byte-for-byte copy of the export under
+    its file name in composed Unicode (NFC), the form git stores, so that a clone on any
+    system finds the copy under the name ``dataset.toml`` records;
     ``datasets/<name>/mapping.toml``, the mapping as ``write_mapping()`` writes it, which
     you may edit; ``datasets/<name>/dataset.toml``, the record of the export's name and
     hash, the read options with the format and delimiter resolved, and the number of
@@ -259,11 +286,12 @@ def add_dataset(
         project names may have 64 characters, but the dataset keeps its status as the run
         ``<name>-status``, whose name must keep to those 64.
     source : str or os.PathLike
-        The survey export, a ``.csv`` or ``.tsv`` file. Data frames are not accepted. The
-        project keeps the export under its file name, so the name must be one macOS,
-        Linux and Windows all accept: none of ``/``, ``\``, ``:``, ``*``, ``?``, ``"``,
-        ``<``, ``>``, ``|`` or a control character, no space or ``.`` at its end, and not
-        a Windows device name such as ``nul.csv``.
+        The survey export, a ``.csv`` or ``.tsv`` file, read at the path as given. Data
+        frames are not accepted. The project keeps the export under its file name, composed
+        to NFC, so the name must be one macOS, Linux and Windows all accept: none of
+        ``/``, ``\``, ``:``, ``*``, ``?``, ``"``, ``<``, ``>``, ``|`` or a control
+        character, no space or ``.`` at its end, and not a Windows device name such as
+        ``nul.csv``.
     mapping : SurveyMapping, str or os.PathLike
         The mapping, or a mapping TOML file.
     read_options : ReadOptions or mapping, optional
@@ -274,7 +302,7 @@ def add_dataset(
     -------
     Survey
         The survey, as ``open_dataset`` reads it back while its files and the settings stay
-        as they are.
+        as they are: its source names the file as the project keeps it.
 
     Raises
     ------
@@ -345,7 +373,10 @@ def add_dataset(
         msg += f"data frames are not supported, got {type(source).__name__}"
         raise TypeError(msg)
     export_path = Path(source)
-    _check_export_name(export_path)
+    # The raw copy's name, composed (NFC) as git stores a file name: a name macOS gives
+    # decomposed would otherwise be recorded in a form a clone on Linux or Windows lacks.
+    kept = unicodedata.normalize("NFC", export_path.name)
+    _check_export_name(export_path, kept)
     context = _project_context(root, manifest)
     resolved = _mapping(mapping, context.instruments)
     # Hashed before it is parsed, so a change during the parse shows in the copy's hash and
@@ -355,9 +386,11 @@ def add_dataset(
     _same_hash(export_path, survey.source.hash, checked, what="export")
     data = export_path.read_bytes()
     actual = _unchanged(export_path, data, checked, what="export")
+    if survey.source.name != kept:  # named as open_dataset will name it, from the copy
+        survey = dataclasses.replace(survey, source=survey.source.model_copy(update={"name": kept}))
     status_frame, status_sidecar = prepare_run(survey, status)
     record = DatasetRecord(
-        source=survey.source.name,
+        source=kept,
         raw_hash=actual,
         read_options=survey.source.read_options,
         n_rows=survey.n(),
@@ -416,7 +449,11 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
         If the raw file's bytes changed since the dataset was added, or while it was read;
         if ``dataset.toml`` records a hash the manifest does not; or if the registered
         circumplex the mapping names no longer has its registered bytes. The message names
-        the file and both hashes.
+        the file and both hashes. This error for a changed file, and ``ProjectFormatError``
+        for a missing one, carry a hint: for the raw file, to restore it from a copy of the
+        project, or to add the export under another dataset name, since the dataset cannot
+        be added again under its own; for the registered circumplex, to restore it or to
+        register the same file again.
     ProjectEntryExistsError
         If the project registers the circumplex the mapping names under a label this
         soundscapy also ships.
@@ -439,14 +476,17 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
     dataset = _dataset(root, manifest, name)
     record = _listed_record(root, manifest, dataset)
     raw = root / raw_file(dataset, record.source)
-    read_checked(raw, record.raw_hash, what="raw file")
+    read_checked(
+        raw, record.raw_hash, what="raw file", missing_hint=_RAW_HINT, changed_hint=_RAW_HINT
+    )
     context = _project_context(root, manifest)
     mapping = _read_mapping(root / mapping_file(dataset), instruments=context.instruments)
     survey = _read(raw, mapping, record.read_options, context)
     # The parse reads the file again; the hash the survey records is taken after it.
     what = f"raw file {os.fspath(raw)!r}"
-    hint = "no program may write to a project's raw files; restore the file's bytes as added"
-    check_digest(survey.source.hash, record.raw_hash, what=what, source="the manifest", hint=hint)
+    check_digest(
+        survey.source.hash, record.raw_hash, what=what, source="the manifest", hint=_RAW_HINT
+    )
     return survey
 
 
@@ -577,6 +617,9 @@ def context_table(
 
     Pass it to ``join_context()`` with the survey ``open_dataset`` returns:
     ``join_context(open_dataset(p, d), context_table(p, d, "location"), "location")``.
+    The table is checked against the manifest as this returns, and only its path is
+    returned: a change to the table made after that, by another process changing the
+    project, is not detected by the read that follows, which reads the path again.
 
     Parameters
     ----------
@@ -610,6 +653,9 @@ def context_table(
     DataIntegrityError
         Otherwise, if the file's bytes changed since it was added, or ``dataset.toml``
         records a hash the manifest does not; the message names the file and both hashes.
+        This error for a changed table, and ``ProjectFormatError`` for a missing one, carry
+        the hint to restore it from a copy of the project, or to add the table again with
+        ``add_table(..., overwrite=True)``.
 
     References
     ----------
@@ -628,7 +674,13 @@ def context_table(
     # A change moves a table before its record: one that did not finish can leave the table
     # aside, and one committed after the record was read can replace it.
     with reading_listed(root, manifest):
-        read_checked(path, table.hash, what=f"{level} table")
+        read_checked(
+            path,
+            table.hash,
+            what=f"{level} table",
+            missing_hint=_TABLE_HINT,
+            changed_hint=_TABLE_HINT,
+        )
     return path
 
 
@@ -645,6 +697,11 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
     ``angle_set()`` never sees it. The set may be for a circumplex the project registers;
     whether it matches the survey's circumplex and its number of positions is checked when
     it is used.
+
+    Registering the same file again changes nothing while the stored file has the
+    registered bytes. If the stored file is missing or its bytes changed, registering the
+    same file again writes it again, in one change to the project, which lists what it
+    listed: that restores it.
 
     Parameters
     ----------
@@ -673,7 +730,6 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
         the same name after case-folding in another spelling (the message names both
         spellings); or if the project registers the same label, the same after
         case-folding, from a file with other bytes (the message names both hashes).
-        Registering the same bytes again changes nothing.
     DataIntegrityError
         If the file changed between being read and being copied; the message names it and
         both hashes.
@@ -710,6 +766,11 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
     mapping names it, the stored file is checked against the recorded hash.
     ``circumplex()`` never sees it.
 
+    Registering the same file again changes nothing while the stored file has the
+    registered bytes. If the stored file is missing or its bytes changed, registering the
+    same file again writes it again, in one change to the project, which lists what it
+    listed: that restores it.
+
     Parameters
     ----------
     project : str or os.PathLike
@@ -738,7 +799,6 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
         circumplex of the same name after case-folding in another spelling (the message
         names both spellings); or if the project registers the same label, the same after
         case-folding, from a file with other bytes (the message names both hashes).
-        Registering the same bytes again changes nothing.
     DataIntegrityError
         If the file changed between being read and being copied; the message names it and
         both hashes.
@@ -779,7 +839,11 @@ def _register(
     source: Path,
     checked: str,
 ) -> None:
-    """Copy a validated file into the project under its label, unless the label is refused."""
+    """Copy a validated file into the project under its label, unless the label is refused.
+
+    A label already registered from the same bytes is written again only when its copy is
+    missing or no longer has those bytes; otherwise nothing is written.
+    """
     check_name(found.name, what=kind.what)
     check_name(found.version, what=f"{kind.what} version")
     label = versioned_label(found.name, found.version)
@@ -804,21 +868,27 @@ def _register(
         raise ProjectEntryExistsError(msg, hint=hint)
     data = source.read_bytes()
     digest = _unchanged(source, data, checked, what=f"{kind.what} file")
+    stored = registered_file(kind.folder, found.name, found.version)
     versions = {entry.version: entry for entry in registered if entry.name == found.name}
     version = existing_name(found.version, versions)
-    if version is not None:
-        if versions[version].hash == digest:
-            return
+    if version is None:
+        listed = (*registered, RegisteredFile(name=found.name, version=found.version, hash=digest))
+    elif versions[version].hash != digest:
         existing = versioned_label(found.name, version)
         msg = f"the project already registers the {kind.what} {existing!r} from a file with "
         msg += f"hash {versions[version].hash}; {os.fspath(source)!r}, which declares "
         msg += f"{label!r}, has hash {digest}"
         hint = "give the file a new version to register it beside the registered one"
         raise ProjectEntryExistsError(msg, hint=hint)
-    entry = RegisteredFile(name=found.name, version=found.version, hash=digest)
+    elif (root / stored).is_file() and hash_file(root / stored) == digest:
+        return  # registered, and its copy has the registered bytes: nothing to change
+    else:
+        # Registered with these bytes, but the copy is missing or was changed: the change
+        # writes the copy again, and the manifest lists what it listed.
+        listed = registered
     with transaction(root) as txn:
-        txn.stage_file(registered_file(kind.folder, found.name, found.version)).write_bytes(data)
-        txn.commit(manifest.model_copy(update={kind.field: (*registered, entry)}))
+        txn.stage_file(stored).write_bytes(data)
+        txn.commit(manifest.model_copy(update={kind.field: listed}))
 
 
 def _shipped_named(name: str) -> list[str]:
@@ -847,12 +917,12 @@ def _check_dataset_name(name: str) -> None:
     check_name(name, what="dataset")
 
 
-def _check_export_name(source: Path) -> None:
-    """Refuse an export whose file name, which its raw copy keeps, Windows cannot hold."""
-    problem = file_name_problem(source.name)
+def _check_export_name(source: Path, kept: str) -> None:
+    """Refuse an export whose file name, as its raw copy keeps it, Windows cannot hold."""
+    problem = file_name_problem(kept)
     if problem is not None:
         msg = f"the export {os.fspath(source)!r} cannot be added: the project keeps it under "
-        msg += f"its file name, and {source.name!r} is not allowed: {problem}"
+        msg += f"its file name, and {kept!r} is not allowed: {problem}"
         raise FileFormatError(msg, hint=_FILE_NAME_HINT)
 
 
@@ -902,7 +972,8 @@ class _RegisteredInstruments(Instruments):
         ProjectEntryExistsError
             If the installed soundscapy also ships a circumplex under that label.
         ProjectFormatError
-            If the registered file is missing; the message names it.
+            If the registered file is missing; the message names it, and the hint says to
+            restore it or to register the same file again.
         DataIntegrityError
             If the file's bytes no longer match the registered hash; the message names the
             file and both hashes, and the hint the remedy.
@@ -928,7 +999,8 @@ class _RegisteredInstruments(Instruments):
         ProjectEntryExistsError
             If the installed soundscapy also ships an angle set under that label.
         ProjectFormatError
-            If the registered file is missing; the message names it.
+            If the registered file is missing; the message names it, and the hint says to
+            restore it or to register the same file again.
         DataIntegrityError
             If the file's bytes no longer match the registered hash; the message names the
             file and both hashes, and the hint the remedy.
@@ -960,9 +1032,17 @@ class _RegisteredInstruments(Instruments):
             hint += ", and use that name"
             raise ProjectEntryExistsError(msg, hint=hint)
         path = self._root / registered_file(kind.folder, name, version)
-        hint = "restore the file's registered bytes, or give the edited file a new version "
-        hint += f"and register it with {kind.register}"
-        data = read_checked(path, digest, what=f"registered {kind.what} file", hint=hint)
+        missing = "restore the file from a copy of the project, or register the same file "
+        missing += f"again with {kind.register}"
+        changed = f"{missing}; to keep the edit, give the edited file a new version and "
+        changed += f"register it with {kind.register}"
+        data = read_checked(
+            path,
+            digest,
+            what=f"registered {kind.what} file",
+            missing_hint=missing,
+            changed_hint=changed,
+        )
         context = f"registered {kind.what} file {os.fspath(path)!r}"
         return from_toml(model, data.decode("utf-8"), context=context), digest
 

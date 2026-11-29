@@ -414,8 +414,14 @@ def write_manifest(root: Path, manifest: Manifest) -> None:
     write_text(root / MANIFEST_FILE, json_text(manifest))
 
 
-def read_checked(path: Path, expected: str, *, what: str, hint: str = "") -> bytes:
+def read_checked(
+    path: Path, expected: str, *, what: str, missing_hint: str, changed_hint: str
+) -> bytes:
     """Read a frozen file and check its bytes against the hash recorded for it.
+
+    What puts such a file right depends on its kind, so the caller gives each hint: a
+    registered file is registered again, but a raw file's dataset cannot be added again
+    under its name.
 
     Parameters
     ----------
@@ -425,7 +431,9 @@ def read_checked(path: Path, expected: str, *, what: str, hint: str = "") -> byt
         The ``h1`` hash recorded when the file was added.
     what : str
         What the file is, such as ``"raw file"``; it starts the message.
-    hint : str, optional
+    missing_hint : str
+        What to try next when the file does not exist, carried by the error.
+    changed_hint : str
         What to try next when the bytes' hash is not ``expected``, carried by the error.
 
     Returns
@@ -437,15 +445,14 @@ def read_checked(path: Path, expected: str, *, what: str, hint: str = "") -> byt
     ------
     ProjectFormatError
         If the file does not exist: the project lacks a file its manifest lists. The message
-        names it.
+        names it, and the error carries ``missing_hint``.
     DataIntegrityError
         If the bytes' hash is not ``expected``; the message names the file and both hashes,
-        and the error carries ``hint``.
+        and the error carries ``changed_hint``.
     """
     named = f"{what} {os.fspath(path)!r}"
-    restore = "restore the file from a copy of the project, or add it to the project again"
-    data = _bytes(path, named, hint=restore)
-    check_digest(hash_bytes(data), expected, what=named, hint=hint)
+    data = _bytes(path, named, hint=missing_hint)
+    check_digest(hash_bytes(data), expected, what=named, hint=changed_hint)
     return data
 
 

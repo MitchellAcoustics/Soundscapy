@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from soundscapy._model import from_toml, to_toml
 from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
@@ -15,6 +16,7 @@ from soundscapy.errors import (
     FileFormatError,
     MappingError,
     ProjectEntryExistsError,
+    ProjectFormatError,
 )
 from soundscapy.provenance import hash_file
 from soundscapy.survey import context
@@ -25,6 +27,7 @@ from soundscapy.workspace import (
     context_table,
     init_project,
 )
+from soundscapy.workspace._records import DatasetRecord
 from soundscapy.workspace._store import read_project
 from tests._helpers import (
     COMPLETE,
@@ -87,6 +90,51 @@ def test_a_changed_table_is_refused(root, tmp_path):
         context_table(root, "small", "location")
     assert hash_file(stored) in str(err.value)
     assert hash_file(source) in str(err.value)
+
+
+@pytest.mark.parametrize(
+    ("damage", "error"),
+    [("missing", ProjectFormatError), ("edited", DataIntegrityError)],
+    ids=["missing", "edited"],
+)
+def test_a_damaged_table_is_restored_by_adding_it_again_as_its_hint_says(
+    root, tmp_path, damage, error
+):
+    source = _table(tmp_path)
+    add_table(root, "small", "location", source)
+    stored = root / "datasets" / "small" / "context" / "location.csv"
+    if damage == "missing":
+        stored.unlink()
+    else:
+        stored.write_bytes(stored.read_bytes().replace(b"Venice", b"Verona"))
+    with pytest.raises(error, match=re.escape(repr(str(stored)))) as err:
+        context_table(root, "small", "location")
+    assert "copy of the project" in err.value.hint
+    assert "add_table(..., overwrite=True)" in err.value.hint
+    add_table(root, "small", "location", source, overwrite=True)
+    assert location_cities(root) == ["Venice", "London", "Venice"]
+
+
+def test_a_listed_table_deleted_from_dataset_toml_is_refused_naming_it(root, tmp_path):
+    add_table(root, "small", "location", _table(tmp_path))
+    record_path = root / "datasets" / "small" / "dataset.toml"
+    record = from_toml(DatasetRecord, record_path.read_text(encoding="utf-8"))
+    # The record keeps an empty [context] table, which a valid record needs.
+    record_path.write_text(to_toml(record.model_copy(update={"context": {}})), encoding="utf-8")
+    listed = read_project(root).datasets["small"].context["location"]
+    again = _table(tmp_path, "LocationID,city\nA,Rome\nB,Paris\n", name="again.csv")
+    before = project_files(root)
+    # The manifest lists a location table the record no longer holds: an edit, which a
+    # reader reports and a change refuses to build on, rather than a table never added.
+    for call in (
+        lambda: context_table(root, "small", "location"),
+        lambda: add_table(root, "small", "location", again),
+    ):
+        with pytest.raises(DataIntegrityError, match=re.escape(repr(str(record_path)))) as err:
+            call()
+        assert listed in str(err.value)
+        assert "'location' table" in str(err.value)
+    assert project_files(root) == before
 
 
 @pytest.mark.parametrize("name", ["sites.txt", "sites.xlsx"])

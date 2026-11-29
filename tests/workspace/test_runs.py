@@ -34,6 +34,7 @@ from soundscapy.survey.context import ContextJoinSettings, join_context
 from soundscapy.survey.read import ImportSettings
 from soundscapy.tables import Table
 from soundscapy.workspace import (
+    _runs,
     export,
     export_run,
     init_project,
@@ -381,12 +382,39 @@ def test_a_run_folder_the_manifest_does_not_list_is_not_read(root, isd_survey):
         read_run(root, "unlisted")
 
 
-def test_a_run_without_its_sidecar_is_refused(root, isd_survey):
+@pytest.mark.parametrize("lost", ["sidecar", "folder"])
+def test_a_run_without_its_sidecar_is_refused_and_saved_again_as_its_hint_says(
+    root, isd_survey, lost
+):
     save_run(root, "isd-status", isd_survey)
     folder = root / "runs" / "isd-status"
-    (folder / "status.json").unlink()
-    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(folder)))):
+    if lost == "folder":
+        shutil.rmtree(folder)
+    else:
+        (folder / "status.json").unlink()
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(folder)))) as err:
         read_run(root, "isd-status")
+    assert "save the result again" in err.value.hint
+    save_run(root, "isd-status", isd_survey, overwrite=True)
+    assert read_run(root, "isd-status").frame.shape[0] == isd_survey.n()
+
+
+def test_a_sidecar_lost_once_it_was_found_is_refused_with_the_same_hint(
+    root, isd_survey, monkeypatch
+):
+    save_run(root, "isd-status", isd_survey)
+    sidecar = root / "runs" / "isd-status" / "status.json"
+    real = _runs.read_checked
+
+    def lost_first(path, *args, **kwargs):
+        path.unlink()  # as another program deletes it, once the reader found it there
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(_runs, "read_checked", lost_first)
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(sidecar)))) as err:
+        read_run(root, "isd-status")
+    assert "manifest lists" in str(err.value)
+    assert "save the result again" in err.value.hint
 
 
 def _readers(tmp_path):
@@ -403,8 +431,9 @@ def test_a_run_without_its_table_is_refused_naming_it(root, isd_coords, tmp_path
     path = root / "runs" / "isd-project" / "coordinates.parquet"
     path.unlink()
     for read in _readers(tmp_path):
-        with pytest.raises(ProjectFormatError, match=re.escape(repr(str(path)))):
+        with pytest.raises(ProjectFormatError, match=re.escape(repr(str(path)))) as err:
             read(root, "isd-project")
+        assert "save the result again" in err.value.hint
 
 
 def test_a_damaged_table_is_refused_naming_it(root, isd_coords, tmp_path):

@@ -213,7 +213,8 @@ def read_run(project: str | os.PathLike[str], name: str) -> Table:
     ------
     ProjectFormatError
         If ``project`` is not a project; if the run's folder does not hold exactly one
-        sidecar, or its sidecar or parquet file is missing (the message names it); if the
+        sidecar, or its sidecar or parquet file is missing (the message names it, and the
+        hint says to save the result again, which replaces the run whole); if the
         sidecar is not UTF-8 JSON describing the table, or its settings do not validate; or
         if the run's files are missing, or the sidecar's bytes, or the table's hash or
         columns, are not the ones the manifest and the sidecar record, because of a change
@@ -490,9 +491,15 @@ def _saved(root: Path, run: str, listed: RunEntry) -> tuple[RunSidecar, pd.DataF
         names = ", ".join(run_file(run, kind, ".json").name for kind in _KINDS)
         msg = f"the folder {os.fspath(folder)!r} of run {run!r} holds {len(kinds)} "
         msg += f"sidecars; a run's folder holds exactly one of {names}"
-        raise ProjectFormatError(msg)
+        raise ProjectFormatError(msg, hint=_CHANGED_HINT)
     sidecar_path = root / run_file(run, kinds[0], ".json")
-    data = read_checked(sidecar_path, listed.sidecar_hash, what="sidecar", hint=_CHANGED_HINT)
+    data = read_checked(
+        sidecar_path,
+        listed.sidecar_hash,
+        what="sidecar",
+        missing_hint=_CHANGED_HINT,
+        changed_hint=_CHANGED_HINT,
+    )
     sidecar = parse_json(data, RunSidecar, what=f"sidecar {os.fspath(sidecar_path)!r}")
     table_path = root / run_file(run, kinds[0], ".parquet")
     try:

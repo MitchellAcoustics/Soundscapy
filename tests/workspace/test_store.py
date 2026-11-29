@@ -693,6 +693,16 @@ def test_readers_report_a_table_overwrite_that_did_not_finish(
     assert location_cities(study) == ["Venice", "London"]
 
 
+@pytest.mark.parametrize("reader", list(_DATASET_READERS))
+def test_readers_report_a_first_table_of_a_level_that_did_not_finish(study, tmp_path, reader):
+    venice = write_text(tmp_path, _VENICE, "venice.csv")
+    # Killed at the manifest: the table, and the record that holds it, are in place, but the
+    # manifest lists no table for the level. A reader compares every level the record or the
+    # manifest holds, so it reports the change rather than serve the unlisted table.
+    leftover = _interrupted(study, lambda: add_table(study, "small", "location", venice))
+    _assert_unfinished(lambda: _DATASET_READERS[reader](study), leftover)
+
+
 @pytest.mark.parametrize(
     "at",
     [
@@ -1169,10 +1179,15 @@ def test_a_change_is_refused_when_another_was_committed_or_put_back_since_it_rea
 # --- Hash checks --------------------------------------------------------------------------------
 
 
+# Each kind of frozen file is put right its own way, so the caller gives both hints.
+_HINTS = {"missing_hint": "restore it", "changed_hint": "restore its bytes"}
+
+
 def test_a_file_whose_bytes_match_its_hash_is_read(tmp_path):
     path = tmp_path / "raw.csv"
     path.write_bytes(b"id,PAQ1\n1,5\n")
-    assert read_checked(path, hash_bytes(b"id,PAQ1\n1,5\n"), what="raw file") == b"id,PAQ1\n1,5\n"
+    expected = hash_bytes(b"id,PAQ1\n1,5\n")
+    assert read_checked(path, expected, what="raw file", **_HINTS) == b"id,PAQ1\n1,5\n"
 
 
 def test_a_file_whose_bytes_changed_raises_naming_both_hashes(tmp_path):
@@ -1180,15 +1195,17 @@ def test_a_file_whose_bytes_changed_raises_naming_both_hashes(tmp_path):
     path.write_bytes(b"id,PAQ1\n1,4\n")
     expected = hash_bytes(b"id,PAQ1\n1,5\n")
     with pytest.raises(DataIntegrityError, match=re.escape(repr(str(path)))) as err:
-        read_checked(path, expected, what="raw file")
+        read_checked(path, expected, what="raw file", **_HINTS)
     assert str(err.value).startswith("raw file ")
     assert expected in str(err.value)
     assert hash_bytes(b"id,PAQ1\n1,4\n") in str(err.value)
+    assert err.value.hint == "restore its bytes"
 
 
 def test_a_missing_file_is_one_the_project_lacks_named_as_it_is_listed(tmp_path):
     path = tmp_path / "raw.csv"
     with pytest.raises(ProjectFormatError, match=re.escape(repr(str(path)))) as err:
-        read_checked(path, hash_bytes(b"id,PAQ1\n1,5\n"), what="raw file")
+        read_checked(path, hash_bytes(b"id,PAQ1\n1,5\n"), what="raw file", **_HINTS)
     assert str(err.value).startswith("raw file ")
     assert "manifest lists" in str(err.value)
+    assert err.value.hint == "restore it"

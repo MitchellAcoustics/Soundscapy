@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import tomllib
+import unicodedata
 from pathlib import Path
 
 import numpy as np
@@ -370,6 +371,49 @@ def test_a_missing_file_the_manifest_lists_is_refused_naming_it(root, small, fil
     with pytest.raises(ProjectFormatError, match=re.escape(repr(str(missing)))) as err:
         open_dataset(root, "small")
     assert "the project lacks a file its manifest lists" in str(err.value)
+
+
+@pytest.mark.parametrize(
+    ("damage", "error"),
+    [("missing", ProjectFormatError), ("edited", DataIntegrityError)],
+    ids=["missing", "edited"],
+)
+def test_a_damaged_raw_files_hint_gives_only_what_the_project_allows(root, small, damage, error):
+    add_dataset(root, "small", small, _mapping())
+    raw = root / "datasets" / "small" / "raw" / "small.csv"
+    if damage == "missing":
+        raw.unlink()
+    else:
+        with raw.open("ab") as handle:
+            handle.write(b"\n")
+    with pytest.raises(error, match=re.escape(repr(str(raw)))) as err:
+        open_dataset(root, "small")
+    assert "copy of the project" in err.value.hint
+    assert "another name" in err.value.hint
+    # Adding the dataset again under its name is refused, so the hint does not offer it;
+    # adding the export under another name, which it offers, works.
+    with pytest.raises(ProjectEntryExistsError):
+        add_dataset(root, "small", small, _mapping())
+    add_dataset(root, "again", small, _mapping())
+    assert open_dataset(root, "again").n() == 3
+
+
+def test_an_export_named_in_decomposed_unicode_is_kept_under_the_composed_name(root, tmp_path):
+    # The file name "Ano.csv" with a tilde on the n, decomposed (NFD) as macOS can name a
+    # file; git stores the composed form (NFC), which a Linux or Windows clone then holds.
+    decomposed = "An\u0303o.csv"
+    composed = unicodedata.normalize("NFC", decomposed)
+    assert composed == "A\u00f1o.csv"
+    export = write_csv(tmp_path, HEADER, *ROWS, name=decomposed)
+    added = add_dataset(root, "small", export, _mapping())
+    record = tomllib.loads((root / "datasets/small/dataset.toml").read_text(encoding="utf-8"))
+    assert record["source"] == composed
+    # Compared as the names the folder lists: macOS file systems may treat both forms as one
+    # file, so a lookup by either name would find it.
+    assert [path.name for path in (root / "datasets/small/raw").iterdir()] == [composed]
+    opened = open_dataset(root, "small")
+    assert opened.source.name == added.source.name == composed
+    assert opened.response_id.tolist() == ["r1", "r2", "r3"]
 
 
 def test_a_raw_file_changed_while_it_is_read_is_refused(root, small, monkeypatch):

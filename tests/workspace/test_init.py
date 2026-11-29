@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
 import tomllib
 
 import pytest
@@ -47,7 +50,7 @@ def test_the_settings_file_extends_the_default_profile_with_no_overrides(tmp_pat
     assert read_settings_file(root / "settings.toml") == ("sal-2026@1", {})
 
 
-def test_git_keeps_the_line_ends_of_the_hash_checked_folders(tmp_path):
+def test_git_keeps_the_line_ends_of_the_hash_checked_files(tmp_path):
     root = init_project(tmp_path / "study")
     lines = (root / ".gitattributes").read_text(encoding="utf-8").splitlines()
     rules = [line for line in lines if line and not line.startswith("#")]
@@ -56,7 +59,47 @@ def test_git_keeps_the_line_ends_of_the_hash_checked_folders(tmp_path):
         "angle_sets/** -text",
         "circumplexes/** -text",
         "runs/** -text",
+        "manifest.json -text",
+        ".staging/** -text",
     ]
+
+
+_GIT = shutil.which("git")
+
+
+@pytest.mark.skipif(_GIT is None, reason="git is not on PATH")
+def test_a_git_clone_that_converts_line_ends_keeps_the_manifest_and_staging_bytes(tmp_path):
+    root = init_project(tmp_path / "study")
+    # What a change killed mid-commit leaves, which a project can be committed with: settling
+    # it compares manifest.json's bytes with the journal's hash, and puts the old copy back.
+    staged = {
+        ".staging/0123456789abcdef/journal.json": b'{\n  "manifest_hash": "h1-sha256:a"\n}\n',
+        ".staging/0123456789abcdef/old/runs/r1/table.csv": b"id,city\nA,Venice\n",
+    }
+    for relpath, data in staged.items():
+        (root / relpath).parent.mkdir(parents=True, exist_ok=True)
+        (root / relpath).write_bytes(data)
+    kept = {"manifest.json": (root / "manifest.json").read_bytes(), **staged}
+    # The user's and the system's git settings are left out, so only these apply.
+    empty = tmp_path / "gitconfig"
+    empty.write_bytes(b"")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1"}
+    author = ["-c", "user.name=soundscapy", "-c", "user.email=tests@example.invalid"]
+
+    def git(*args: str) -> None:
+        assert _GIT is not None  # the test is skipped without git
+        subprocess.run([_GIT, *author, *args], env=env, check=True, capture_output=True)
+
+    git("-C", str(root), "init", "-q")
+    git("-C", str(root), "add", "-A")
+    git("-C", str(root), "commit", "-q", "-m", "a project")
+    clone = tmp_path / "clone"
+    # Git for Windows checks out with core.autocrlf=true by default.
+    git("clone", "-q", "--config", "core.autocrlf=true", str(root), str(clone))
+    # The clone converts line ends where .gitattributes does not stop it, as in settings.toml.
+    assert b"\r\n" in (clone / "settings.toml").read_bytes()
+    for relpath, data in kept.items():
+        assert (clone / relpath).read_bytes() == data, relpath
 
 
 @pytest.mark.usefixtures("windows_newlines")

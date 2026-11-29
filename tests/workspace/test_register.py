@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import pickle
 import re
+import warnings
 from typing import TYPE_CHECKING
 
 import pytest
@@ -14,6 +15,7 @@ from soundscapy._model import COL_ANGLE_SET, COL_INCLUDED
 from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
+    MediumConfidenceLanguageWarning,
     ProjectEntryExistsError,
     ProjectFormatError,
     SettingsError,
@@ -32,9 +34,17 @@ from soundscapy.workspace import (
 )
 from soundscapy.workspace._records import RegisteredFile
 from soundscapy.workspace._store import read_project
-from tests._helpers import INDOOR, SYNTHETIC_TIERS, medium_warning, project_files, write_csv
+from tests._helpers import (
+    INDOOR,
+    SYNTHETIC_TIERS,
+    medium_warning,
+    one_revision_on,
+    project_files,
+    write_csv,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 INDOOR_FILE = INDOOR / "circumplex.toml"
@@ -209,9 +219,67 @@ def test_a_registered_angle_set_may_name_a_registered_circumplex(root, tmp_path)
 @pytest.mark.parametrize(("register", "source"), [ANGLE_SET, CIRCUMPLEX])
 def test_registering_the_same_bytes_again_changes_nothing(root, register, source):
     register(root, source)
+    revision = read_project(root).revision
     before = project_files(root)
     register(root, source)
     assert project_files(root) == before
+    assert read_project(root).revision == revision  # no change was committed
+
+
+def _stored(register) -> str:
+    """Where the project keeps the file each kind's test source registers."""
+    if register is register_circumplex:
+        return "circumplexes/indoor-test/1.toml"
+    return "angle_sets/synthetic-tiers/1.toml"
+
+
+def _used(root: Path, register) -> Callable[[], object]:
+    """Add the dataset that uses ``register``'s file; return the call that looks it up.
+
+    The circumplex is looked up as the dataset is opened, the angle set as the synthetic
+    survey is projected with it. That projection warns about its Medium language, qab, which
+    is not what these tests check, so the call silences it.
+    """
+    if register is register_circumplex:
+        _add_indoor(root)
+        return lambda: open_dataset(root, "indoor")
+    _add_tiers(root)
+
+    def project_tiers() -> object:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", MediumConfidenceLanguageWarning)
+            return _project_tiers(open_dataset(root, "tiers"))
+
+    return project_tiers
+
+
+@pytest.mark.parametrize(("register", "source"), [ANGLE_SET, CIRCUMPLEX])
+@pytest.mark.parametrize(
+    ("damage", "error"),
+    [("missing", ProjectFormatError), ("edited", DataIntegrityError)],
+    ids=["missing", "edited"],
+)
+def test_a_damaged_registered_file_is_restored_by_registering_the_same_file_again(
+    root, register, source, damage, error
+):
+    register(root, source)
+    look_up = _used(root, register)
+    stored = root / _stored(register)
+    if damage == "missing":
+        stored.unlink()
+    else:
+        with stored.open("ab") as handle:
+            handle.write(b"# edited\n")
+    with pytest.raises(error, match=re.escape(repr(str(stored)))) as err:
+        look_up()
+    assert "copy of the project" in err.value.hint
+    assert f"register the same file again with {register.__name__}" in err.value.hint
+    manifest = read_project(root)
+    register(root, source)
+    assert stored.read_bytes() == source.read_bytes()
+    # Written again in one change, which lists what the project listed, one revision on.
+    assert read_project(root) == one_revision_on(manifest)
+    look_up()
 
 
 @pytest.mark.parametrize(("register", "source"), [ANGLE_SET, CIRCUMPLEX])

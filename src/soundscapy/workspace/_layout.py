@@ -67,7 +67,7 @@ SETTINGS_FILE: Final = PurePosixPath("settings.toml")
 MANIFEST_FILE: Final = PurePosixPath("manifest.json")
 """The manifest, the list of everything the project holds."""
 GITATTRIBUTES: Final = PurePosixPath(".gitattributes")
-"""The git attributes file that keeps git from rewriting the hash-checked files."""
+"""The git attributes file that keeps git from rewriting the files compared with hashes."""
 STAGING: Final = PurePosixPath(".staging")
 """The folder where a change is written before it is moved into place."""
 
@@ -88,7 +88,8 @@ FROZEN_FOLDERS: Final = (DATASETS, ANGLE_SETS, CIRCUMPLEXES, RUNS)
 """The folders holding files checked against the hashes of their bytes.
 
 The copies of the user's files, and each run's sidecar, so git must not convert their line
-ends.
+ends. ``.gitattributes`` also covers ``MANIFEST_FILE`` and ``STAGING``, whose bytes settling
+an interrupted change compares with its journal's hash or puts back.
 """
 
 OS_METADATA_FILES: Final = frozenset({".DS_Store", "Thumbs.db", "desktop.ini"})

@@ -1467,7 +1467,10 @@ Amended at S4 plan review (applied 2026-11-28), from what was built:
   bytes match the recorded hash (`DataIntegrityError` naming both hashes otherwise), so
   `join_context(open_dataset(p, d), context_table(p, d, "location"), "location")` joins the
   project's own table. A level not added raises `DataReferenceError` listing the dataset's
-  tables.
+  tables. Amended at S4 final review (applied 2026-11-29): the table is checked against the
+  manifest as `context_table` returns, and only its path is returned, so a change another
+  process makes to the table after that is not detected by `join_context`, which reads the
+  path again (a known residual of the `Path` return).
 
 `correlate(..., features=<table>, on="location")` takes the joined `Table`, and `attach` adds its
 columns to the user's frame, so course case 2's site-level variables need no special code. Recording
@@ -2303,11 +2306,14 @@ explicit name fails). Tests use
 # save_settings writes it; the manifest lists circumplexes too; .gitattributes, .staging/ and
 # circumplexes/ are added; mapping.draft.toml goes with suggest_mapping (§12); <table> is
 # coordinates, table or status.
+# Amended at S4 final review (applied 2026-11-29): .gitattributes also covers manifest.json and
+# .staging/, since settling an interrupted change compares manifest.json's bytes with the hash
+# its journal recorded and puts back the hash-checked copies kept under .staging/.
 <project>/
   soundscapy-project.toml        # format = 1, created_utc, soundscapy_version
   settings.toml                  # extends = "sal-2026@1", plus overrides
   manifest.json                  # revision; datasets, runs (table and sidecar hashes), angle sets, circumplexes: names, hashes, versions
-  .gitattributes                 # "-text" on datasets/, angle_sets/, circumplexes/, runs/: git keeps their bytes
+  .gitattributes                 # "-text" on datasets/, angle_sets/, circumplexes/, runs/, manifest.json, .staging/: git keeps their bytes
   .staging/<random>/             # only while a change is written, or after one was interrupted
   angle_sets/<name>/<version>.toml
   circumplexes/<name>/<version>.toml
@@ -2380,12 +2386,16 @@ differs, this wins.
   name that any shipped angle set or circumplex uses, in any version; a name equal to a
   registered one after case-folding but spelled otherwise, in any version; and a label equal
   to a registered one after case-folding with other bytes (the message names both hashes).
-  Registering the same bytes again changes nothing.
+  Registering the same bytes again changes nothing. Amended at S4 final review (applied
+  2026-11-29): that holds while the project's copy has the registered bytes; when the copy is
+  missing or its bytes changed, registering the same file again writes the copy again, in one
+  change that lists what the project listed (the manifest one revision on), which restores it.
 - **Lookup.** Inside the workspace, circumplexes resolve from the project's registered files,
   then the shipped ones; angle sets from `angle_sets=`, then the registered ones, then the
   shipped ones. A registered file is hash-checked each time a lookup reaches it: bytes that no
   longer match the manifest raise `DataIntegrityError` naming the file, both hashes and the
-  remedy (restore the registered bytes, or register the edited file under a new version). A
+  remedy (restore the registered bytes, or register the edited file under a new version;
+  amended at S4 final review (applied 2026-11-29): or register the same file again). A
   registered label that the installed soundscapy also ships, because a later release added it,
   raises `ProjectEntryExistsError` at lookup. Provenance records a registered file as `{kind,
   name, version, hash}` with its file hash. `circumplex()` and `angle_set()` see shipped data
@@ -2475,7 +2485,12 @@ dataset's files, in its `dataset.toml`) and run tables
 (the frame hash, recorded in the sidecar and the manifest). Editable, read as they stand on the
 next open or run, with each edit recorded through the result's `profile`, `overrides` and
 `mapping_hash`: `settings.toml` and `mapping.toml`. `dataset.toml` is written only by the
-workspace and validated on read (`ProjectFormatError` when malformed).
+workspace and validated on read (`ProjectFormatError` when malformed). Amended at S4 final
+review (applied 2026-11-29): the error for a frozen file that is missing or changed carries a
+hint that is true for its kind. Any of them can be restored from a copy of the project; beyond
+that, a context table is added again with `add_table(..., overwrite=True)`, a registered file is
+registered again from the same file, a raw file's export is added under another dataset name
+(the dataset's own name stays taken), and a run is saved again.
 
 **Names.** A dataset or run name, and the name and version a registered file declares, is 1 to
 64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, not ending in `.`,
@@ -2487,7 +2502,10 @@ that its status run `<name>-status` keeps to 64. The export's file name, which i
 keeps, must be one macOS, Linux and Windows all accept: not empty, `.` or `..`; none of `/`,
 `\`, `:`, `*`, `?`, `"`, `<`, `>`, `|` or a control character; no space or `.` at its end; not a
 Windows device name before a dot. Another raises `FileFormatError` whose hint says to rename
-the file.
+the file. Amended at S4 final review (applied 2026-11-29): the name is composed to Unicode NFC
+before it is checked, recorded as `dataset.toml`'s `source` and given to the raw copy, since git
+stores file names composed and a name macOS gives decomposed (NFD) would not be found on a
+Linux or Windows clone; the export itself is read at the path as given.
 
 **Writes.** Every file the workspace writes goes to a temporary file in its folder and is moved
 in with `os.replace`; a `PermissionError` becomes `OutputFileLockedError` naming the path. TOML
