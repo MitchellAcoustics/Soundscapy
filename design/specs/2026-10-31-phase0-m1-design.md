@@ -2306,7 +2306,7 @@ explicit name fails). Tests use
 <project>/
   soundscapy-project.toml        # format = 1, created_utc, soundscapy_version
   settings.toml                  # extends = "sal-2026@1", plus overrides
-  manifest.json                  # revision; datasets, runs, angle sets, circumplexes: names, hashes, versions
+  manifest.json                  # revision; datasets, runs (table and sidecar hashes), angle sets, circumplexes: names, hashes, versions
   .gitattributes                 # "-text" on datasets/, angle_sets/, circumplexes/: git keeps their bytes
   .staging/<random>/             # only while a change is written, or after one was interrupted
   angle_sets/<name>/<version>.toml
@@ -2418,39 +2418,41 @@ staging folder `.staging/<random>/`. Committing writes a journal there (what it 
 it moves aside, the folders it creates and the hash of the manifest it replaces), moves aside
 whatever it replaces or removes, moves the staged files and folders into place, and replaces
 `manifest.json` last, through a temporary file and `os.replace`. The manifest records a
-`revision`, a non-negative integer that counts the changes committed to the project:
-`init_project` writes 0, and each commit writes its manifest with the revision one more than
-the one it replaces, so every commit changes `manifest.json`, even one whose manifest lists the
-same files and hashes (a run saved again with the same table and other settings or notes). That
-replacement is the commit point: a failure before it moves everything back, so a failed or
-interrupted call leaves the project as it was. A change interrupted mid-commit (the process
-killed) is settled from its journal by the next change (`add_dataset`, `add_table`,
-`register_angle_set`, `register_circumplex`, `save_run` or `run`) before that change reads
-anything else of the project, even when it is then refused. The commit landed if and only if
-`manifest.json` no longer has the recorded hash; then the old copies are deleted. Otherwise
-what was moved in goes back out and the old copies go back in. A staging folder without a
-journal moved nothing, and is deleted. Settling never changes the manifest; it puts the
-project back as its manifest lists it. A commit refuses with `ProjectFormatError`, before it
-moves anything, while another staging folder holds a journal. Readers never settle, since a
-reader may run while another process commits. They trust only what the manifest lists, and
-check what records hashes of its own against it: `dataset.toml` must give the raw file the
-manifest's hash and hold the manifest's context tables with their hashes, and a run's table
-must have the manifest's frame hash. A disagreement, or a listed file or run folder that is
+`revision`, a non-negative integer that counts the times it has been written: `init_project`
+writes 0, and each commit writes its manifest with the revision one more than the one it
+replaces, so every commit changes `manifest.json`. That replacement is the commit point: a
+failure before it moves everything back, so a failed call leaves the project's files as they
+were. A change interrupted mid-commit (the process killed) is settled from its journal by the
+next change (`add_dataset`, `add_table`, `register_angle_set`, `register_circumplex`, `save_run`
+or `run`) before that change reads anything else of the project, even when it is then refused.
+The commit landed if and only if `manifest.json` no longer has the recorded hash; then the old
+copies are deleted. Otherwise what was moved in goes back out and the old copies go back in.
+Putting a change back, at once after a failure or by the next change after a kill, changes
+nothing the manifest lists: once the files are as it lists them, the manifest is written again,
+one revision on, before the journal is deleted; if that write fails too, the journal stays and
+the next change finishes. A staging folder without a journal moved nothing, and is deleted. A
+commit refuses with `ProjectFormatError`, before it moves anything, while another staging folder
+holds a journal. Readers never settle, since a reader may run while another process commits.
+They trust only what the manifest lists, and check what records hashes of its own against it:
+`dataset.toml` must give the raw file the manifest's hash and hold the manifest's context tables
+with their hashes, and a run's sidecar must have the bytes whose hash the manifest lists, and
+its table the manifest's frame hash. A disagreement, or a listed file or run folder that is
 missing or replaced while it is read (a run's table whose columns are no longer the ones its
 sidecar lists), comes from a change when a staging folder holds a journal: `ProjectFormatError`
 naming that folder, whose hint says the project's next change puts the project back as its
 manifest lists it. It also comes from a change when the manifest is no longer the one the
-reader read, as when another process committed while the reader read: `ProjectFormatError`
-saying the project changed while it was being read, whose hint says to read it again.
-Otherwise it is an edit: `DataIntegrityError` naming the file and both hashes, for a missing
-file `ProjectFormatError` naming it, and for a run's table that is not the parquet its sidecar
-lists `FileFormatError` naming it. A file or folder the manifest does not list is ignored, and
-replaced by the next write of that name. One process writes to a project at a time; M1 has no
-lock. Amended at S4 code review (applied 2026-11-29): the next change settles an interrupted
-one before it reads the project, not as it commits, and readers check `dataset.toml` against
-the manifest; the manifest records a revision, so every commit replaces it and a commit landed
-exactly when `manifest.json` no longer has the recorded hash; and readers report a listed file
-that is missing or replaced during a change, or a change committed while they read, as a
+reader read, as when another process committed a change, or put one back, while the reader
+read: `ProjectFormatError` saying the project changed while it was being read, whose hint says
+to read it again. Otherwise it is an edit: `DataIntegrityError` naming the file and both hashes,
+for a missing file `ProjectFormatError` naming it, and for a run's table that is not the parquet
+its sidecar lists `FileFormatError` naming it. A file or folder the manifest does not list is
+ignored, and replaced by the next write of that name. One process writes to a project at a
+time; M1 has no lock. Amended at S4 code review (applied 2026-11-29): the next change settles an
+interrupted one before it reads the project, not as it commits, and readers check `dataset.toml`
+against the manifest; the manifest records a revision, written again whenever a change is
+committed or put back, so a commit landed exactly when `manifest.json` no longer has the
+recorded hash, and it lists each run's sidecar hash; and readers report a listed file that is
+missing or replaced during a change, or a change committed or put back while they read, as a
 change.
 
 **Frozen and editable files.** Frozen, and hash-checked whenever they are used, with

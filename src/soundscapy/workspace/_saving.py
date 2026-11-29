@@ -15,6 +15,7 @@ from soundscapy._frames import NUMPY_KINDS, array_kind, column_kinds, write_parq
 from soundscapy.distribution.coordinates import Coordinates
 from soundscapy.errors import DataReferenceError
 from soundscapy.projection.project import ProjectionSettings
+from soundscapy.provenance import hash_file
 from soundscapy.survey.context import ContextJoinSettings
 from soundscapy.survey.read import ImportSettings
 from soundscapy.tables import Table
@@ -101,13 +102,15 @@ def stage_run(txn: Transaction, run: str, frame: pd.DataFrame, sidecar: RunSidec
     Returns
     -------
     RunEntry
-        The run's manifest entry, for the manifest the change commits.
+        The run's manifest entry, for the manifest the change commits: the table's hash
+        and the hash of the sidecar's bytes as written.
     """
     txn.stage_folder(run_dir(run))
     write_parquet(frame, txn.staged(run_file(run, sidecar.kind, ".parquet")), sidecar.columns)
-    write_sidecar(sidecar, txn.staged(run_file(run, sidecar.kind, ".json")))
+    sidecar_path = txn.staged(run_file(run, sidecar.kind, ".json"))
+    write_sidecar(sidecar, sidecar_path)
     write_csv(frame, txn.staged(run_file(run, sidecar.kind, ".csv")))
-    return RunEntry(frame_hash=sidecar.frame_hash)
+    return RunEntry(frame_hash=sidecar.frame_hash, sidecar_hash=hash_file(sidecar_path))
 
 
 def settings_model(operation: str) -> type[FrozenModel]:

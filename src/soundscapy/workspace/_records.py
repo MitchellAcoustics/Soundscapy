@@ -153,16 +153,21 @@ class DatasetRecord(FrozenModel):
 
 
 class RunEntry(FrozenModel):
-    """A saved run as the manifest lists it.
+    """A saved run as the manifest lists it: the hashes of its table and its sidecar.
 
     Attributes
     ----------
     frame_hash : str
         The ``h1`` hash of the run's table, as ``frame_hash`` computes it and its sidecar
         records it.
+    sidecar_hash : str
+        The ``h1`` hash of the bytes of the run's sidecar, ``<table>.json``, so that a run
+        saved again with the same table but other settings, provenance or notes is told
+        apart from the one it replaced.
     """
 
     frame_hash: StrictStr
+    sidecar_hash: StrictStr
 
 
 class RegisteredFile(FrozenModel):
@@ -189,15 +194,17 @@ class Manifest(FrozenModel):
     Every change to a project is committed by replacing the manifest, once each file the
     change moves is in place, with one that lists the project as the change leaves it, its
     revision one more. Replacing it is the commit point: a file or folder the manifest does
-    not list is not part of the project.
+    not list is not part of the project. A change that fails or is killed after its commit
+    began is put back, and the manifest is then written again, listing what it listed, its
+    revision one more.
 
     Attributes
     ----------
     revision : int
-        How many changes have been committed to the project since it was created: 0 in a
-        new project. Each commit adds one, so its manifest differs from the one it replaces
-        even when it lists the same files and hashes, as when a run is saved again with the
-        same table and other notes.
+        How many times the manifest has been written since the project was created: 0 in a
+        new project, and one more for each change committed and each one put back. A reader
+        that read one revision and meets another knows the project changed while it read,
+        even when both list the same files and hashes.
     datasets : dict of str to DatasetEntry
         Each dataset's name, mapped to its entry.
     runs : dict of str to RunEntry

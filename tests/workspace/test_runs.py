@@ -29,6 +29,7 @@ from soundscapy.errors import (
     RunExistsError,
 )
 from soundscapy.projection.project import ProjectionSettings
+from soundscapy.provenance import hash_file
 from soundscapy.survey.context import ContextJoinSettings, join_context
 from soundscapy.survey.read import ImportSettings
 from soundscapy.tables import Table
@@ -86,8 +87,12 @@ def test_saved_coordinates_read_back_equal(root, isd_coords, tmp_path):
     folder = root / "runs" / "isd-project"
     names = sorted(path.name for path in folder.iterdir())
     assert names == ["coordinates.csv", "coordinates.json", "coordinates.parquet"]
-    expected_hash = frame_hash(isd_coords.to_frame())
-    assert read_project(root).runs == {"isd-project": RunEntry(frame_hash=expected_hash)}
+    # The manifest lists the run by its table's hash and its sidecar's bytes.
+    expected = RunEntry(
+        frame_hash=frame_hash(isd_coords.to_frame()),
+        sidecar_hash=hash_file(folder / "coordinates.json"),
+    )
+    assert read_project(root).runs == {"isd-project": expected}
     # The run's CSV copy is what export writes for the same result.
     export(isd_coords, tmp_path / "export.csv")
     assert (folder / "coordinates.csv").read_bytes() == (tmp_path / "export.csv").read_bytes()
@@ -166,7 +171,9 @@ def _with_fixture_run(tmp_path) -> tuple[Path, dict]:
     root = init_project(tmp_path / "study")
     shutil.copytree(RUN_FIXTURE, root / "runs" / "isd-location")
     sidecar = json.loads((RUN_FIXTURE / "table.json").read_text(encoding="utf-8"))
-    entry = RunEntry(frame_hash=sidecar["frame_hash"])
+    entry = RunEntry(
+        frame_hash=sidecar["frame_hash"], sidecar_hash=hash_file(RUN_FIXTURE / "table.json")
+    )
     write_manifest(root, read_project(root).model_copy(update={"runs": {"isd-location": entry}}))
     return root, sidecar
 
@@ -257,8 +264,11 @@ def test_overwrite_replaces_the_whole_run(root, isd_survey, isd_coords, name):
     names = sorted(path.name for path in folder.iterdir())
     assert names == ["coordinates.csv", "coordinates.json", "coordinates.parquet"]
     assert [path.name for path in (root / "runs").iterdir()] == ["isd"]
-    expected_hash = frame_hash(isd_coords.to_frame())
-    assert read_project(root).runs == {"isd": RunEntry(frame_hash=expected_hash)}
+    expected = RunEntry(
+        frame_hash=frame_hash(isd_coords.to_frame()),
+        sidecar_hash=hash_file(folder / "coordinates.json"),
+    )
+    assert read_project(root).runs == {"isd": expected}
     assert_coordinates_equal(read_coordinates(root, name), isd_coords)
 
 
@@ -267,6 +277,7 @@ def test_an_overwrite_whose_old_files_are_locked_keeps_the_old_run(
 ):
     save_run(root, "isd", isd_survey)
     before = _snapshot(root)
+    manifest = read_project(root)
     folder = root / "runs" / "isd"
     replace = os.replace
 
@@ -279,7 +290,12 @@ def test_an_overwrite_whose_old_files_are_locked_keeps_the_old_run(
     monkeypatch.setattr(os, "replace", locked)
     with pytest.raises(OutputFileLockedError, match=re.escape(repr(str(folder)))):
         save_run(root, "isd", isd_coords, overwrite=True)
-    assert _snapshot(root) == before
+    # The old run's files are as they were. The change, put back, wrote the manifest again,
+    # listing what it listed, one revision on.
+    after = _snapshot(root)
+    assert after.pop("manifest.json") != before.pop("manifest.json")
+    assert after == before
+    assert read_project(root) == manifest.model_copy(update={"revision": manifest.revision + 1})
 
 
 # --- What reading checks ------------------------------------------------------------------------
@@ -304,9 +320,24 @@ def test_a_run_whose_files_are_another_runs_is_refused(root, isd_survey):
     for name in ("status.parquet", "status.json"):
         shutil.copyfile(root / "runs" / "first" / name, root / "runs" / "all" / name)
     manifest = read_project(root)
-    with pytest.raises(DataIntegrityError, match=re.escape(manifest.runs["all"].frame_hash)) as err:
+    # The sidecar is checked first: its bytes are the other run's.
+    sidecar = root / "runs" / "all" / "status.json"
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(sidecar)))) as err:
         read_run(root, "all")
-    assert manifest.runs["first"].frame_hash in str(err.value)
+    assert manifest.runs["all"].sidecar_hash in str(err.value)
+    assert manifest.runs["first"].sidecar_hash in str(err.value)
+
+
+def test_an_edited_sidecar_is_refused_naming_both_hashes(root, isd_survey):
+    save_run(root, "isd-status", isd_survey)
+    path = root / "runs" / "isd-status" / "status.json"
+    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    # Other notes: the table and the frame hash its sidecar records are as saved.
+    path.write_text(json.dumps({**sidecar, "notes": ["edited"]}), encoding="utf-8")
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(path)))) as err:
+        read_run(root, "isd-status")
+    assert read_project(root).runs["isd-status"].sidecar_hash in str(err.value)
+    assert hash_file(path) in str(err.value)
 
 
 def test_a_sidecar_whose_frame_hash_was_rewritten_is_refused(root, isd_survey):
@@ -316,9 +347,12 @@ def test_a_sidecar_whose_frame_hash_was_rewritten_is_refused(root, isd_survey):
     sidecar = json.loads(path.read_text(encoding="utf-8"))
     recorded = sidecar["frame_hash"]
     # Another table's hash, so that only the sidecar disagrees: the table still matches the
-    # manifest.
+    # manifest, which is rewritten to list the edited sidecar's bytes.
     rewritten = frame_hash(read_run(root, "joined").frame.head(1))
     path.write_text(json.dumps({**sidecar, "frame_hash": rewritten}), encoding="utf-8")
+    manifest = read_project(root)
+    entry = manifest.runs["joined"].model_copy(update={"sidecar_hash": hash_file(path)})
+    write_manifest(root, manifest.model_copy(update={"runs": {"joined": entry}}))
     assert read_project(root).runs["joined"].frame_hash == recorded
     table = root / "runs" / "joined" / "table.parquet"
     with pytest.raises(DataIntegrityError, match=re.escape(repr(str(table)))) as err:

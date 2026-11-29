@@ -302,7 +302,10 @@ def add_dataset(
         and both hashes.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program,
-        including one that a change which did not finish left to be put back first.
+        including one that a change which did not finish left to be put back first. Also
+        if the change cannot be put back in full once it failed, as when the manifest
+        cannot be written for lack of disk space: the message names the staging folder
+        that keeps its journal, which the next change finishes putting back.
     FileFormatError
         If the export's file name is one Windows cannot hold; the hint says to rename it.
     MappingError, FileFormatError, EncodingError, ColumnCollisionError
@@ -504,7 +507,10 @@ def add_table(
         message names the file and both hashes.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program,
-        including one that a change which did not finish left to be put back first.
+        including one that a change which did not finish left to be put back first. Also
+        if the change cannot be put back in full once it failed, as when the manifest
+        cannot be written for lack of disk space: the message names the staging folder
+        that keeps its journal, which the next change finishes putting back.
 
     References
     ----------
@@ -662,7 +668,10 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
         both hashes.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program,
-        including one that a change which did not finish left to be put back first.
+        including one that a change which did not finish left to be put back first. Also
+        if the change cannot be put back in full once it failed, as when the manifest
+        cannot be written for lack of disk space: the message names the staging folder
+        that keeps its journal, which the next change finishes putting back.
 
     References
     ----------
@@ -719,7 +728,10 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
         both hashes.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program,
-        including one that a change which did not finish left to be put back first.
+        including one that a change which did not finish left to be put back first. Also
+        if the change cannot be put back in full once it failed, as when the manifest
+        cannot be written for lack of disk space: the message names the staging folder
+        that keeps its journal, which the next change finishes putting back.
 
     References
     ----------

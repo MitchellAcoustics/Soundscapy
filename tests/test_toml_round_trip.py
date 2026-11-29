@@ -249,7 +249,7 @@ MODELS: list[FrozenModel] = [
             "session": ContextTableRecord(suffix=".tsv", hash="h1-sha256:" + "f" * 64),
         },
     ),
-    RunEntry(frame_hash="h1-sha256:" + "1" * 64),
+    RunEntry(frame_hash="h1-sha256:" + "1" * 64, sidecar_hash="h1-sha256:" + "c" * 64),
     RegisteredFile(name="indoor-test", version="1", hash="h1-sha256:" + "2" * 64),
     Manifest(
         revision=12,
@@ -261,8 +261,12 @@ MODELS: list[FrozenModel] = [
             "ISD.v2_b": DatasetEntry(raw_hash="h1-sha256:" + "6" * 64, context={}),
         },
         runs={
-            "isd-status": RunEntry(frame_hash="h1-sha256:" + "7" * 64),
-            "isd-project": RunEntry(frame_hash="h1-sha256:" + "8" * 64),
+            "isd-status": RunEntry(
+                frame_hash="h1-sha256:" + "7" * 64, sidecar_hash="h1-sha256:" + "d" * 64
+            ),
+            "isd-project": RunEntry(
+                frame_hash="h1-sha256:" + "8" * 64, sidecar_hash="h1-sha256:" + "e" * 64
+            ),
         },
         angle_sets=(
             RegisteredFile(name="satp-local", version="1.5", hash="h1-sha256:" + "9" * 64),

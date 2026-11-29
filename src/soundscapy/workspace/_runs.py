@@ -4,9 +4,10 @@ A run is one result saved under a name, in its own folder ``runs/<run>/``: the t
 ``<table>.parquet``, its sidecar ``<table>.json`` and a copy ``<table>.csv`` to open in a
 spreadsheet, where ``<table>`` says what the result is (``coordinates``, ``table`` or
 ``status``). The sidecar is the authoritative record of the settings, provenance and notes;
-the manifest lists the run with the hash of its table. A reader restores each column's
-kind, then checks the table's hash against both before trusting it. ``run`` opens a
-dataset again, runs an operation on it under the project's settings and saves the result.
+the manifest lists the run with the hashes of its table and of its sidecar's bytes. A reader
+checks the sidecar against the manifest, restores each column's kind, then checks the
+table's hash against both before trusting it. ``run`` opens a dataset again, runs an
+operation on it under the project's settings and saves the result.
 """
 
 from __future__ import annotations
@@ -44,7 +45,8 @@ from soundscapy.workspace._records import ResultKind, RunSidecar
 from soundscapy.workspace._saving import prepare_run, settings_model, stage_run
 from soundscapy.workspace._store import (
     check_not_changing,
-    read_json,
+    parse_json,
+    read_checked,
     read_project,
     read_project_for_change,
     transaction,
@@ -56,7 +58,7 @@ if TYPE_CHECKING:
     import pandas as pd
 
     from soundscapy.survey.read import Survey
-    from soundscapy.workspace._records import Manifest
+    from soundscapy.workspace._records import Manifest, RunEntry
 
 __all__ = ["export_run", "read_coordinates", "read_run", "run", "save_run"]
 
@@ -115,7 +117,7 @@ def save_run(
     ``ssp_flags``). The sidecar holds the settings, provenance and notes, each column's kind
     and the table's hash, and for coordinates their circumplex, origin and label and axis
     columns; the CSV is the file ``export`` writes. The manifest then lists the run with
-    its table's hash. A ``Table``'s ``extra`` tables are not saved.
+    the hashes of its table and its sidecar. A ``Table``'s ``extra`` tables are not saved.
 
     The run is written in one change to the project: if anything fails, the project is
     left as it was, an old run of the name included.
@@ -154,8 +156,10 @@ def save_run(
     OutputFileLockedError
         If the old run cannot be moved aside because one of its files is open in another
         program, as Excel holds a file on Windows; the old run is kept. Also if a change
-        that did not finish cannot be put back first, for the same reason; the message
-        names the staging folder that keeps its old copies.
+        that did not finish cannot be put back first, for the same reason, or this change
+        cannot be put back in full once it failed, as when the manifest cannot be written
+        for lack of disk space: the message names the staging folder that keeps the
+        change's journal and old copies, which the next change finishes putting back.
 
     References
     ----------
@@ -211,20 +215,21 @@ def read_run(project: str | os.PathLike[str], name: str) -> Table:
     ------
     ProjectFormatError
         If ``project`` is not a project; if the run's folder does not hold exactly one
-        sidecar, or its parquet file is missing (the message names it); if the sidecar is
-        not UTF-8 JSON describing the table, or its settings do not validate; or if the
-        run's files are missing, or its table's hash or columns are not the ones its sidecar
-        and the manifest record, because of a change to the project: one that has not
-        finished (the message names the staging folder holding its journal, and the hint
-        says the project's next change puts the project back as its manifest lists it), or
-        one another process committed while the run was read (the hint says to read it
-        again).
+        sidecar, or its sidecar or parquet file is missing (the message names it); if the
+        sidecar is not UTF-8 JSON describing the table, or its settings do not validate; or
+        if the run's files are missing, or the sidecar's bytes, or the table's hash or
+        columns, are not the ones the manifest and the sidecar record, because of a change
+        to the project: one that has not finished (the message names the staging folder
+        holding its journal, and the hint says the project's next change puts the project
+        back as its manifest lists it), or one another process committed or put back while
+        the run was read (the hint says to read it again).
     DataReferenceError
         If the manifest lists no run of that name (the message lists the runs), or the
         sidecar names an operation with no settings model.
     DataIntegrityError
-        Otherwise, if the table's hash is not the one its sidecar and the manifest record;
-        the message names the file and both hashes.
+        Otherwise, if the sidecar's bytes are not the ones the manifest records, or the
+        table's hash is not the one its sidecar and the manifest record; the message names
+        the file and both hashes.
     FileFormatError
         Otherwise, if the parquet file was changed or damaged so that it is no parquet file
         pyarrow can read, or its columns are not those its sidecar lists; the message names
@@ -460,14 +465,14 @@ def run(
 
 
 def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
-    """Return a listed run's stored name, sidecar and table, once the table's hash checks."""
+    """Return a listed run's stored name, sidecar and table, once their hashes check."""
     manifest = read_project(root)
     run = listed_name(root, name, manifest.runs, what="run")
     try:
-        sidecar, frame = _saved(root, run, manifest.runs[run].frame_hash)
+        sidecar, frame = _saved(root, run, manifest.runs[run])
     except (ProjectFormatError, DataIntegrityError, FileFormatError) as err:
         # A change moves a run's folder whole: one that did not finish can leave it aside,
-        # or the new one in while the manifest lists the old one's table; one committed
+        # or the new one in while the manifest lists the old one's sidecar; one committed
         # while the run is read can move it as a file is read, or replace the table, with
         # other columns, after its sidecar was read.
         check_not_changing(root, manifest, found=str(err))
@@ -475,8 +480,12 @@ def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
     return run, sidecar, frame
 
 
-def _saved(root: Path, run: str, listed: str) -> tuple[RunSidecar, pd.DataFrame]:
-    """Return a run's sidecar and table, once the table's hash is its sidecar's and ``listed``."""
+def _saved(root: Path, run: str, listed: RunEntry) -> tuple[RunSidecar, pd.DataFrame]:
+    """Return a run's sidecar and table, once both have the hashes ``listed`` records.
+
+    The sidecar's bytes are checked before anything in them is used, and the table's
+    hash against both the sidecar and the manifest.
+    """
     kinds = [kind for kind in _KINDS if (root / run_file(run, kind, ".json")).is_file()]
     if len(kinds) != 1:
         folder = root / run_dir(run)
@@ -485,7 +494,8 @@ def _saved(root: Path, run: str, listed: str) -> tuple[RunSidecar, pd.DataFrame]
         msg += f"sidecars; a run's folder holds exactly one of {names}"
         raise ProjectFormatError(msg)
     sidecar_path = root / run_file(run, kinds[0], ".json")
-    sidecar = read_json(sidecar_path, RunSidecar, what=f"sidecar {os.fspath(sidecar_path)!r}")
+    data = read_checked(sidecar_path, listed.sidecar_hash, what="sidecar")
+    sidecar = parse_json(data, RunSidecar, what=f"sidecar {os.fspath(sidecar_path)!r}")
     table_path = root / run_file(run, kinds[0], ".parquet")
     try:
         frame = read_parquet(table_path, sidecar.columns)
@@ -495,7 +505,7 @@ def _saved(root: Path, run: str, listed: str) -> tuple[RunSidecar, pd.DataFrame]
     actual = frame_hash(frame)
     what = f"table {os.fspath(table_path)!r} of run {run!r}"
     check_digest(actual, sidecar.frame_hash, what=what, source="its sidecar", hint=_CHANGED_HINT)
-    check_digest(actual, listed, what=what, source="the manifest", hint=_CHANGED_HINT)
+    check_digest(actual, listed.frame_hash, what=what, source="the manifest", hint=_CHANGED_HINT)
     return sidecar, frame
 
 
