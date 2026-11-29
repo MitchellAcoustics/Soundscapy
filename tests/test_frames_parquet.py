@@ -448,7 +448,9 @@ def test_the_file_and_what_is_read_from_it_are_released_on_the_reading_thread(
     # pyarrow holds the opened file, and each buffer it reads through it, until it is done
     # with them. One it releases on an Arrow worker thread must take the GIL there, and an
     # interpreter that exits first never gives it: exit waits for the worker and hangs. So
-    # every one is released on the thread that read, before read_parquet returns or raises.
+    # pyarrow uses the file only on the thread that read, where a worker cannot be left
+    # holding it (pyarrow 26 pre-buffers column chunks through it on its I/O pool unless
+    # told not to), and every one is released there, before read_parquet returns or raises.
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
     names = [f"c{i}" for i in range(30)]  # many column chunks, so many buffers per read
@@ -456,6 +458,7 @@ def test_the_file_and_what_is_read_from_it_are_released_on_the_reading_thread(
     columns = write_parquet(pd.DataFrame({name: [1.0, None] for name in names}), good)
     mistyped = tmp_path / "mistyped.parquet"  # text where float64 was recorded
     pq.write_table(pa.table({name: pa.array(["x", None]) for name in names}), mistyped)
+    used: list[tuple[str, int]] = []  # each attribute of the file pyarrow used, and the thread
     released: list[int] = []  # the thread that released each one
     unreleased: list[weakref.finalize] = []
     open_path = Path.open
@@ -467,13 +470,19 @@ def test_the_file_and_what_is_read_from_it_are_released_on_the_reading_thread(
         unreleased.append(weakref.finalize(thing, on_release))
 
     class Recording:
-        """The opened file, recording the thread that releases it and each buffer read."""
+        """The opened file, recording the thread of each use of it and of each release.
+
+        A release is of the file or of a buffer read through it. ``read`` records its own
+        use; ``__getattr__`` records ``seek``, ``tell`` and every other attribute pyarrow
+        looks up as it hands them over.
+        """
 
         def __init__(self, handle):
             self._handle = handle
             watched(self)
 
         def read(self, *args):
+            used.append(("read", threading.get_ident()))
             view = memoryview(self._handle.read(*args))
             watched(view)
             return view
@@ -486,6 +495,7 @@ def test_the_file_and_what_is_read_from_it_are_released_on_the_reading_thread(
             return self._handle.__exit__(*exc)
 
         def __getattr__(self, name):
+            used.append((name, threading.get_ident()))
             return getattr(self._handle, name)
 
     monkeypatch.setattr(Path, "open", lambda self, *a, **k: Recording(open_path(self, *a, **k)))
@@ -495,6 +505,8 @@ def test_the_file_and_what_is_read_from_it_are_released_on_the_reading_thread(
         with pytest.raises(FileFormatError):
             read_parquet(mistyped, columns)
     gc.collect()
+    assert {"read", "seek"} <= {name for name, _ in used}
+    assert {thread for _, thread in used} == {reader}
     assert len(released) > 40  # the reads went through the recording file, buffers too
     assert not [finalizer for finalizer in unreleased if finalizer.alive]
     assert set(released) == {reader}
