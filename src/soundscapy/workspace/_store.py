@@ -420,8 +420,8 @@ def read_checked(
     """Read a frozen file and check its bytes against the hash recorded for it.
 
     What puts such a file right depends on its kind, so the caller gives each hint: a
-    registered file is registered again, but a raw file's dataset cannot be added again
-    under its name.
+    missing registered file is registered again, but a raw file's dataset cannot be added
+    again under its name.
 
     Parameters
     ----------
@@ -724,7 +724,9 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
     The commit landed if and only if the manifest no longer has the hash the journal
     recorded. Unless it landed, ``_put_back`` moves everything back; then the manifest is
     written again, listing what it listed, one revision on, before the journal goes (see
-    the module docstring). A commit that landed needs nothing moved.
+    the module docstring). A commit that landed needs nothing moved. A journal that is
+    already gone when it is deleted, as when another process settling the same change
+    deleted it first, counts as deleted.
 
     Raises
     ------
@@ -757,7 +759,8 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
             first = failures[0] if cause is None else cause
             raise OutputFileLockedError(msg, hint=hint) from first
     try:
-        journal_path.unlink()
+        # Gone already, as when another process settling the same change deleted it first.
+        journal_path.unlink(missing_ok=True)
     except OSError as err:  # open in another program, or the folder not writable
         # The project is as its manifest lists it, and that manifest no longer has the hash
         # the journal recorded, so the next change settles the journal as landed.

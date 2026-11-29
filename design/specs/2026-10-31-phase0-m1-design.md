@@ -2388,15 +2388,20 @@ differs, this wins.
   to a registered one after case-folding with other bytes (the message names both hashes).
   Registering the same bytes again changes nothing. Amended at S4 final review (applied
   2026-11-29): that holds while the project's copy has the registered bytes; when the copy is
-  missing or its bytes changed, registering the same file again writes the copy again, in one
-  change that lists what the project listed (the manifest one revision on), which restores it.
+  missing, registering the same file again writes the copy again, in one change that lists what
+  the project listed (the manifest one revision on), which restores it. When the copy's bytes
+  changed, registering the same file again raises `DataIntegrityError` naming the copy and both
+  hashes, with the lookup's remedy, and writes nothing: no change moves a registered file that
+  the manifest lists aside, so a lookup, which reads it without checking for a change, never
+  meets one a change moved, and reports a missing or changed copy as the edit it is.
 - **Lookup.** Inside the workspace, circumplexes resolve from the project's registered files,
   then the shipped ones; angle sets from `angle_sets=`, then the registered ones, then the
   shipped ones. A registered file is hash-checked each time a lookup reaches it: bytes that no
   longer match the manifest raise `DataIntegrityError` naming the file, both hashes and the
-  remedy (restore the registered bytes, or register the edited file under a new version;
-  amended at S4 final review (applied 2026-11-29): or register the same file again). A
-  registered label that the installed soundscapy also ships, because a later release added it,
+  remedy (restore the registered bytes, or register the edited file under a new version). Amended
+  at S4 final review (applied 2026-11-29): a registered file that is missing raises
+  `ProjectFormatError` naming it, whose remedy is to restore it or to register the same file
+  again. A registered label that the installed soundscapy also ships, because a later release added it,
   raises `ProjectEntryExistsError` at lookup. Provenance records a registered file as `{kind,
   name, version, hash}` with its file hash. `circumplex()` and `angle_set()` see shipped data
   only, so registering never changes what they return. `read_coordinates` reads no registered
@@ -2476,7 +2481,8 @@ change. Amended at S4 final review (applied 2026-11-29): a commit also refuses w
 change committed or put back since this one read the project is not dropped from the listing
 unless the two commits overlap in time; and a journal that cannot be deleted once its change is settled raises
 `OutputFileLockedError` naming its staging folder, an interrupt that stopped the commit
-staying the interrupt, with the failure added to it as a note.
+staying the interrupt, with the failure added to it as a note. A journal already gone when it is
+deleted, as when another process settling the same change deleted it first, counts as deleted.
 
 **Frozen and editable files.** Frozen, and hash-checked whenever they are used, with
 `DataIntegrityError` naming the file and both hashes: raw files, context tables, registered
@@ -2488,9 +2494,12 @@ next open or run, with each edit recorded through the result's `profile`, `overr
 workspace and validated on read (`ProjectFormatError` when malformed). Amended at S4 final
 review (applied 2026-11-29): the error for a frozen file that is missing or changed carries a
 hint that is true for its kind. Any of them can be restored from a copy of the project; beyond
-that, a context table is added again with `add_table(..., overwrite=True)`, a registered file is
-registered again from the same file, a raw file's export is added under another dataset name
-(the dataset's own name stays taken), and a run is saved again.
+that, a context table is added again with `add_table(..., overwrite=True)`, a missing registered
+file is registered again from the same file (an edited one is registered under a new version
+to keep the edit), a raw file's export is added under another dataset name (the dataset's own
+name stays taken), and a run is saved again. Raw files and registered files are never moved by
+a change once the manifest lists them, so their readers report one that is missing or changed
+as an edit without checking for a change.
 
 **Names.** A dataset or run name, and the name and version a registered file declares, is 1 to
 64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, not ending in `.`,

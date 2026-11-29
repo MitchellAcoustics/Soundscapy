@@ -491,6 +491,27 @@ def test_a_put_back_whose_journal_cannot_be_deleted_names_its_staging_folder(
     assert_put_back(project, before, manifest)
 
 
+def test_a_journal_another_process_deleted_first_counts_as_deleted(project, monkeypatch):
+    before = project_files(project)
+    manifest = _manifest(project)
+    leftover = _interrupted(project, lambda: _commit_changes(project))
+    unlink = Path.unlink
+
+    def deleted_first(self, *, missing_ok=False):
+        if self.name == "journal.json":
+            # Another process settling the same change deletes the journal just before.
+            unlink(self)
+        unlink(self, missing_ok=missing_ok)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", deleted_first)
+        # Settled: nothing is kept, so there is no staging folder to name.
+        settled = read_project_for_change(project)
+    assert not leftover.exists()
+    assert settled == one_revision_on(manifest)
+    assert_put_back(project, before, manifest)
+
+
 def test_a_change_that_only_removes_files_is_put_back_if_killed_part_way(project):
     before = project_files(project)
     manifest = _manifest(project)

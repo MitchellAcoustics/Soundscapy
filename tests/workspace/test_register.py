@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import pickle
 import re
 import warnings
@@ -254,23 +255,14 @@ def _used(root: Path, register) -> Callable[[], object]:
 
 
 @pytest.mark.parametrize(("register", "source"), [ANGLE_SET, CIRCUMPLEX])
-@pytest.mark.parametrize(
-    ("damage", "error"),
-    [("missing", ProjectFormatError), ("edited", DataIntegrityError)],
-    ids=["missing", "edited"],
-)
-def test_a_damaged_registered_file_is_restored_by_registering_the_same_file_again(
-    root, register, source, damage, error
+def test_a_missing_registered_file_is_restored_by_registering_the_same_file_again(
+    root, register, source
 ):
     register(root, source)
     look_up = _used(root, register)
     stored = root / _stored(register)
-    if damage == "missing":
-        stored.unlink()
-    else:
-        with stored.open("ab") as handle:
-            handle.write(b"# edited\n")
-    with pytest.raises(error, match=re.escape(repr(str(stored)))) as err:
+    stored.unlink()
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(stored)))) as err:
         look_up()
     assert "copy of the project" in err.value.hint
     assert f"register the same file again with {register.__name__}" in err.value.hint
@@ -280,6 +272,44 @@ def test_a_damaged_registered_file_is_restored_by_registering_the_same_file_agai
     # Written again in one change, which lists what the project listed, one revision on.
     assert read_project(root) == one_revision_on(manifest)
     look_up()
+
+
+@pytest.mark.parametrize(("register", "source"), [ANGLE_SET, CIRCUMPLEX])
+def test_registering_the_same_file_again_over_an_edited_copy_is_refused_moving_nothing(
+    root, monkeypatch, register, source
+):
+    register(root, source)
+    look_up = _used(root, register)
+    stored = root / _stored(register)
+    with stored.open("ab") as handle:
+        handle.write(b"# edited\n")
+    with pytest.raises(DataIntegrityError, match=re.escape(repr(str(stored)))) as looked_up:
+        look_up()
+    before = project_files(root)
+    moved: list[str] = []
+    replace = os.replace
+
+    def recording(src, dst):
+        moved.append(os.fspath(src))
+        replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", recording)
+        with pytest.raises(DataIntegrityError, match=re.escape(repr(str(stored)))) as err:
+            register(root, source)
+    # Replacing the copy would first move it aside, where a lookup, which reads a registered
+    # file without checking for a change, would meet it missing and report an edit. So
+    # nothing moves, and nothing is written.
+    assert moved == []
+    assert project_files(root) == before
+    assert not (root / ".staging").exists()
+    assert hash_file(source) in str(err.value)
+    assert hash_file(stored) in str(err.value)
+    # The hint is the lookup's: what puts the copy right, which registering it again does not.
+    assert err.value.hint == looked_up.value.hint
+    assert "copy of the project" in err.value.hint
+    assert f"new version and register it with {register.__name__}" in err.value.hint
+    assert "same file again" not in err.value.hint
 
 
 @pytest.mark.parametrize(("register", "source"), [ANGLE_SET, CIRCUMPLEX])

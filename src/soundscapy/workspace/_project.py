@@ -452,8 +452,9 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
         the file and both hashes. This error for a changed file, and ``ProjectFormatError``
         for a missing one, carry a hint: for the raw file, to restore it from a copy of the
         project, or to add the export under another dataset name, since the dataset cannot
-        be added again under its own; for the registered circumplex, to restore it or to
-        register the same file again.
+        be added again under its own; for the registered circumplex, to restore it, or to
+        register the same file again when it is missing, or the edited file under a new
+        version when its bytes changed.
     ProjectEntryExistsError
         If the project registers the circumplex the mapping names under a label this
         soundscapy also ships.
@@ -699,9 +700,11 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
     it is used.
 
     Registering the same file again changes nothing while the stored file has the
-    registered bytes. If the stored file is missing or its bytes changed, registering the
-    same file again writes it again, in one change to the project, which lists what it
-    listed: that restores it.
+    registered bytes. If the stored file is missing, registering the same file again writes
+    it again, in one change to the project, which lists what it listed: that restores it.
+    If the stored file's bytes changed, registering the same file again is refused and
+    writes nothing, since a change never replaces a registered file: restore it from a copy
+    of the project, or give the edited file a new version and register it.
 
     Parameters
     ----------
@@ -732,7 +735,10 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
         case-folding, from a file with other bytes (the message names both hashes).
     DataIntegrityError
         If the file changed between being read and being copied; the message names it and
-        both hashes.
+        both hashes. Also if the project registers the same file but the stored file's
+        bytes changed: the message names the stored file and both hashes, the hint says to
+        restore it or to register the edited file under a new version, and nothing is
+        written.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program,
         including one that a change which did not finish left to be put back first. Also
@@ -767,9 +773,11 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
     ``circumplex()`` never sees it.
 
     Registering the same file again changes nothing while the stored file has the
-    registered bytes. If the stored file is missing or its bytes changed, registering the
-    same file again writes it again, in one change to the project, which lists what it
-    listed: that restores it.
+    registered bytes. If the stored file is missing, registering the same file again writes
+    it again, in one change to the project, which lists what it listed: that restores it.
+    If the stored file's bytes changed, registering the same file again is refused and
+    writes nothing, since a change never replaces a registered file: restore it from a copy
+    of the project, or give the edited file a new version and register it.
 
     Parameters
     ----------
@@ -801,7 +809,10 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
         case-folding, from a file with other bytes (the message names both hashes).
     DataIntegrityError
         If the file changed between being read and being copied; the message names it and
-        both hashes.
+        both hashes. Also if the project registers the same file but the stored file's
+        bytes changed: the message names the stored file and both hashes, the hint says to
+        restore it or to register the edited file under a new version, and nothing is
+        written.
     OutputFileLockedError
         If a file in the project cannot be replaced because it is open in another program,
         including one that a change which did not finish left to be put back first. Also
@@ -842,7 +853,8 @@ def _register(
     """Copy a validated file into the project under its label, unless the label is refused.
 
     A label already registered from the same bytes is written again only when its copy is
-    missing or no longer has those bytes; otherwise nothing is written.
+    missing. A copy whose bytes changed is refused (``_read_registered``) rather than
+    replaced, and otherwise nothing is written.
     """
     check_name(found.name, what=kind.what)
     check_name(found.version, what=f"{kind.what} version")
@@ -880,12 +892,15 @@ def _register(
         msg += f"{label!r}, has hash {digest}"
         hint = "give the file a new version to register it beside the registered one"
         raise ProjectEntryExistsError(msg, hint=hint)
-    elif (root / stored).is_file() and hash_file(root / stored) == digest:
-        return  # registered, and its copy has the registered bytes: nothing to change
-    else:
-        # Registered with these bytes, but the copy is missing or was changed: the change
-        # writes the copy again, and the manifest lists what it listed.
+    elif not (root / stored).exists():
+        # Registered with these bytes, but the copy is missing: the change writes it again,
+        # moving nothing aside, and the manifest lists what it listed.
         listed = registered
+    else:
+        # Registered with these bytes and kept: nothing to change once the copy has them. A
+        # copy whose bytes changed is refused, not replaced, which would move it aside.
+        _read_registered(root / stored, digest, kind)
+        return
     with transaction(root) as txn:
         txn.stage_file(stored).write_bytes(data)
         txn.commit(manifest.model_copy(update={kind.field: listed}))
@@ -976,7 +991,8 @@ class _RegisteredInstruments(Instruments):
             restore it or to register the same file again.
         DataIntegrityError
             If the file's bytes no longer match the registered hash; the message names the
-            file and both hashes, and the hint the remedy.
+            file and both hashes, and the hint says to restore it, or to give the edited
+            file a new version and register it.
         """
         return self._registered(_CIRCUMPLEX, Circumplex, self._circumplex_hashes, name, version)
 
@@ -1003,7 +1019,8 @@ class _RegisteredInstruments(Instruments):
             restore it or to register the same file again.
         DataIntegrityError
             If the file's bytes no longer match the registered hash; the message names the
-            file and both hashes, and the hint the remedy.
+            file and both hashes, and the hint says to restore it, or to give the edited
+            file a new version and register it.
         """
         return self._registered(_ANGLE_SET, AngleSet, self._angle_set_hashes, name, version)
 
@@ -1032,19 +1049,32 @@ class _RegisteredInstruments(Instruments):
             hint += ", and use that name"
             raise ProjectEntryExistsError(msg, hint=hint)
         path = self._root / registered_file(kind.folder, name, version)
-        missing = "restore the file from a copy of the project, or register the same file "
-        missing += f"again with {kind.register}"
-        changed = f"{missing}; to keep the edit, give the edited file a new version and "
-        changed += f"register it with {kind.register}"
-        data = read_checked(
-            path,
-            digest,
-            what=f"registered {kind.what} file",
-            missing_hint=missing,
-            changed_hint=changed,
-        )
+        data = _read_registered(path, digest, kind)
         context = f"registered {kind.what} file {os.fspath(path)!r}"
         return from_toml(model, data.decode("utf-8"), context=context), digest
+
+
+def _read_registered(path: Path, digest: str, kind: _Kind) -> bytes:
+    """Read a registered file's copy in the project, once its bytes have the registered hash.
+
+    It is read without ``reading_listed``: no change moves aside a registered file that the
+    manifest lists, since registering the same file again writes only a missing copy and
+    refuses a changed one, so a copy found missing or changed is an edit, never a change
+    met part way. A missing copy is written again by registering the same file again; a
+    changed one is restored from a copy of the project, or its edit registered under a new
+    version.
+    """
+    missing = "restore the file from a copy of the project, or register the same file again "
+    missing += f"with {kind.register}"
+    changed = "restore the file from a copy of the project; to keep the edit, give the edited "
+    changed += f"file a new version and register it with {kind.register}"
+    return read_checked(
+        path,
+        digest,
+        what=f"registered {kind.what} file",
+        missing_hint=missing,
+        changed_hint=changed,
+    )
 
 
 def _unchanged(source: Path, data: bytes, checked: str, *, what: str) -> str:
