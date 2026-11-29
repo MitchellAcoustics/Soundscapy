@@ -887,8 +887,8 @@ def _restored(column: pa.ChunkedArray, kind: ColumnKind) -> ArrayLike:
     import pyarrow as pa
 
     # Text and categories are built from Python values: a value damaged into bytes that are
-    # not UTF-8 then fails to decode (UnicodeDecodeError), which read_parquet reports, where
-    # pyarrow's own conversions to numpy and pandas raise a bare ArrowException.
+    # not UTF-8 then fails to decode (UnicodeDecodeError), which read_parquet reports as a
+    # damaged file.
     if isinstance(kind, CategoryColumn):
         return pd.Categorical(
             column.to_pylist(), categories=list(kind.categories), ordered=kind.ordered
@@ -934,17 +934,27 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
 
     Raises
     ------
+    FileNotFoundError
+        If ``path`` does not exist.
     FileFormatError
         If the file is not parquet pyarrow can read, as when it was changed or damaged
-        after it was written, or its columns are not those of ``columns``, in that order.
+        after it was written; if a column's values cannot be restored as its kind, as when
+        another tool rewrote it in a type the kind does not describe; or if its columns are
+        not those of ``columns``, in that order.
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     names = [column.name for column in columns]
-    # pyarrow raises ArrowInvalid when it finds no parquet footer and OSError when it
-    # cannot decode the footer it finds. It writes no page checksums, so a damaged value
-    # may read and only fail as text, when a name or a value is decoded (UnicodeDecodeError).
+    # Any failure to read the file or to restore a column from its values means the file
+    # changed after it was written. pyarrow raises ArrowInvalid when it finds no parquet
+    # footer, OSError when it cannot decode the footer it finds, and other ArrowExceptions
+    # as it reads. It writes no page checksums, so a damaged value may read and only fail as
+    # text, when a name or a value is decoded (UnicodeDecodeError, a ValueError). A column
+    # rewritten in a type its kind does not describe fails as numpy and pandas restore it:
+    # text read as float64 or Int64 (ValueError) or as boolean (TypeError), an infinity read
+    # as Int64 (OverflowError), lists read as boolean (IndexError). The open stays outside
+    # the try, so a missing file is FileNotFoundError, never a damaged file.
     with Path(path).open("rb") as source:  # a file object, as in write_parquet
         try:
             table = pq.read_table(source)
@@ -953,7 +963,14 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
                 restored = {
                     column.name: _restored(table.column(column.name), column) for column in columns
                 }
-        except (pa.ArrowInvalid, OSError, UnicodeDecodeError) as err:
+        except (
+            pa.ArrowException,
+            OSError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            IndexError,
+        ) as err:
             msg = f"{os.fspath(path)!r} is not a parquet file pyarrow can read: {err}"
             raise FileFormatError(msg, hint=_DAMAGED_HINT) from err
     if found != names:

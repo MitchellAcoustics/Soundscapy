@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 import re
+import tempfile
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 from packaging.version import Version
 from pandas.testing import assert_frame_equal
 from pydantic import TypeAdapter
@@ -80,7 +85,8 @@ def test_a_mixed_frame_reads_back_equal_with_its_nulls(tmp_path):
             "s": pd.Series(["x", None, ""], dtype=TEXT),
         }
     )
-    assert_frame_equal(back, expected, check_dtype=True)
+    # Exact, with no tolerance: parquet stores float64 bit for bit.
+    assert_frame_equal(back, expected, check_dtype=True, check_exact=True)
     # A null text cell stays a null, never the text "None" (what astype(str) gives on 2.2).
     assert back["o"].isna().tolist() == [False, True, False]
     assert back["s"].isna().tolist() == [False, True, False]
@@ -90,6 +96,57 @@ def test_the_frame_hash_survives_writing_and_reading(tmp_path):
     frame = _mixed()
     _, back = _round_trip(frame, tmp_path)
     assert frame_hash(back) == frame_hash(frame)
+
+
+_FLOAT64 = np.finfo(np.float64)
+_SMALLEST_SUBNORMAL = 5e-324  # 2**-1074, the float64 next above zero
+
+
+# st.floats() draws every float64, NaN, infinities, subnormals and -0.0 among them; the
+# example holds each of those edges at once, with the smallest normal value and the largest
+# and most negative finite ones.
+@given(st.lists(st.floats(), max_size=30))
+@example(
+    [
+        math.nan,
+        -0.0,
+        0.0,
+        _SMALLEST_SUBNORMAL,
+        -_SMALLEST_SUBNORMAL,
+        float(_FLOAT64.tiny),
+        float(_FLOAT64.max),
+        float(_FLOAT64.min),
+        math.inf,
+        -math.inf,
+    ]
+)
+@settings(deadline=None)  # per-example file I/O
+def test_float64_values_read_back_bit_for_bit(values):
+    frame = pd.DataFrame({"f": np.array(values, dtype=np.float64)})
+    # A temporary directory per example: hypothesis cannot share a function-scoped tmp_path.
+    with tempfile.TemporaryDirectory() as folder:
+        _, back = _round_trip(frame, Path(folder))
+    written = frame["f"].to_numpy()
+    read = back["f"].to_numpy()
+    assert read.dtype == np.float64
+    # pyarrow writes a NaN as a null, which reads back as NaN in the same place but not with
+    # the NaN's own sign and payload bits; every other value keeps its bits.
+    nan = np.isnan(written)
+    assert np.isnan(read).tolist() == nan.tolist()
+    assert read[~nan].tobytes() == written[~nan].tobytes()
+    assert frame_hash(back) == frame_hash(frame)
+
+
+@given(st.lists(st.one_of(st.none(), st.integers(-(2**63), 2**63 - 1)), max_size=30))
+@example([2**53 + 1, None, -(2**53) - 1, -(2**63), 2**63 - 1])
+@settings(deadline=None)  # per-example file I/O
+def test_int64_values_and_nulls_read_back_exactly(values):
+    # Beyond 2**53 not every integer is a float64, so a path through float64 would change it.
+    frame = pd.DataFrame({"i": pd.array(values, dtype="Int64")})
+    with tempfile.TemporaryDirectory() as folder:
+        _, back = _round_trip(frame, Path(folder))
+    assert back["i"].dtype == pd.Int64Dtype()
+    assert [None if value is pd.NA else int(value) for value in back["i"].array] == values
 
 
 _STR_DTYPE = pytest.mark.skipif(
@@ -161,7 +218,8 @@ def test_numpy_integers_and_booleans_read_back_as_nullable_kinds(tmp_path):
             "b": pd.array([True, False], dtype="boolean"),
         }
     )
-    assert_frame_equal(back, expected, check_dtype=True)
+    # Exact, with no tolerance: parquet stores int64 and booleans as written.
+    assert_frame_equal(back, expected, check_dtype=True, check_exact=True)
     assert frame_hash(back) == frame_hash(frame)
 
 
@@ -281,6 +339,33 @@ def test_reading_a_damaged_file_raises_a_file_format_error_naming_it(tmp_path, d
     with pytest.raises(FileFormatError, match=re.escape(repr(str(path)))) as err:
         read_parquet(path, columns)
     assert "changed or damaged" in err.value.hint
+
+
+@pytest.mark.parametrize(
+    ("values", "kind"),
+    [
+        pytest.param(["x", None, "y"], "float64", id="text-as-float64"),
+        pytest.param(["x", None, "y"], "Int64", id="text-as-Int64"),
+        pytest.param(["x", None, "y"], "boolean", id="text-as-boolean"),
+        pytest.param([math.inf, None], "Int64", id="infinity-as-Int64"),
+        pytest.param([[True], [False]], "boolean", id="lists-as-boolean"),
+    ],
+)
+def test_a_column_whose_values_cannot_take_its_kind_raises_naming_the_file(tmp_path, values, kind):
+    # Another tool rewrote the table in types its recorded kinds no longer describe: the
+    # values cannot be restored, which reads as a changed file, never as a bare error.
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "table.parquet"
+    pq.write_table(pa.table({"a": pa.array(values)}), path)
+    with pytest.raises(FileFormatError, match=re.escape(repr(str(path)))) as err:
+        read_parquet(path, (PlainColumn(name="a", kind=kind),))
+    assert "changed or damaged" in err.value.hint
+
+
+def test_a_missing_file_is_not_found_rather_than_damaged(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        read_parquet(tmp_path / "missing.parquet", (PlainColumn(name="a", kind="float64"),))
 
 
 def test_reading_refuses_a_file_whose_columns_differ_from_the_kinds(tmp_path):
