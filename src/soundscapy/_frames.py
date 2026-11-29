@@ -969,10 +969,12 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
     # well as an ArrowException) goes to the caller as it was raised.
     with Path(path).open("rb") as source:  # a file object, as in write_parquet
         try:
-            # One file's reader, not read_table: read_table scans with pyarrow's dataset
-            # reader, whose worker thread can drop its reference to the file after the read
-            # returns, and an interpreter that exits before that thread gets the GIL hangs.
-            table = pq.ParquetFile(source).read()
+            # One file's reader, decoding on this thread. pyarrow holds the file object and
+            # each buffer read through it until it is done with them, and one released on
+            # an Arrow worker thread must take the GIL there: an interpreter that exits
+            # first never gives it, and exit hangs waiting for the worker. read_table's
+            # dataset scanner and a threaded read both release them on worker threads.
+            table = pq.ParquetFile(source).read(use_threads=False)
             found = table.column_names
             if found == names:
                 restored = {

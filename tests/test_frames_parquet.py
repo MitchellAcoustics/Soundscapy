@@ -8,6 +8,7 @@ import math
 import os
 import re
 import tempfile
+import threading
 import weakref
 from pathlib import Path
 
@@ -441,36 +442,62 @@ def test_running_out_of_memory_while_reading_is_not_reported_as_a_damaged_file(
         read_parquet(path, columns)
 
 
-def test_no_reference_to_the_file_outlives_the_read(tmp_path, monkeypatch):
-    # A reference to the opened file that pyarrow drops on one of its worker threads after
-    # the read returns can hang interpreter exit: the worker waits for the GIL while exit
-    # waits for the worker. So none may be left once read_parquet returns or raises.
+def test_the_file_and_what_is_read_from_it_are_released_on_the_reading_thread(
+    tmp_path, monkeypatch
+):
+    # pyarrow holds the opened file, and each buffer it reads through it, until it is done
+    # with them. One it releases on an Arrow worker thread must take the GIL there, and an
+    # interpreter that exits first never gives it: exit waits for the worker and hangs. So
+    # every one is released on the thread that read, before read_parquet returns or raises.
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")
+    names = [f"c{i}" for i in range(30)]  # many column chunks, so many buffers per read
     good = tmp_path / "good.parquet"
-    columns = write_parquet(pd.DataFrame({"a": [1.0, 2.0]}), good)
+    columns = write_parquet(pd.DataFrame({name: [1.0, None] for name in names}), good)
     mistyped = tmp_path / "mistyped.parquet"  # text where float64 was recorded
-    pq.write_table(pa.table({"a": pa.array(["x", None])}), mistyped)
-    opened: list[weakref.ref[object]] = []
+    pq.write_table(pa.table({name: pa.array(["x", None]) for name in names}), mistyped)
+    released: list[int] = []  # the thread that released each one
+    unreleased: list[weakref.finalize] = []
     open_path = Path.open
 
-    def recording_open(self, *args, **kwargs):
-        handle = open_path(self, *args, **kwargs)
-        opened.append(weakref.ref(handle))
-        return handle
+    def on_release() -> None:
+        released.append(threading.get_ident())
 
-    monkeypatch.setattr(Path, "open", recording_open)
-    outlived = 0
-    for _ in range(50):
+    def watched(thing: object) -> None:
+        unreleased.append(weakref.finalize(thing, on_release))
+
+    class Recording:
+        """The opened file, recording the thread that releases it and each buffer read."""
+
+        def __init__(self, handle):
+            self._handle = handle
+            watched(self)
+
+        def read(self, *args):
+            view = memoryview(self._handle.read(*args))
+            watched(view)
+            return view
+
+        def __enter__(self):
+            self._handle.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._handle.__exit__(*exc)
+
+        def __getattr__(self, name):
+            return getattr(self._handle, name)
+
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: Recording(open_path(self, *a, **k)))
+    reader = threading.get_ident()
+    for _ in range(20):
         read_parquet(good, columns)
-        gc.collect()
-        outlived += opened[-1]() is not None
         with pytest.raises(FileFormatError):
             read_parquet(mistyped, columns)
-        gc.collect()
-        outlived += opened[-1]() is not None
-    assert len(opened) == 100  # each read opened its file once, through Path.open
-    assert outlived == 0
+    gc.collect()
+    assert len(released) > 40  # the reads went through the recording file, buffers too
+    assert not [finalizer for finalizer in unreleased if finalizer.alive]
+    assert set(released) == {reader}
 
 
 def test_reading_refuses_a_file_whose_columns_differ_from_the_kinds(tmp_path):
