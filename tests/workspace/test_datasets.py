@@ -37,7 +37,15 @@ from soundscapy.workspace import (
 )
 from soundscapy.workspace._records import DatasetEntry
 from soundscapy.workspace._store import read_project
-from tests._helpers import COMPLETE, COMPLETE_B, LABELS, project_files, raw_mapping, write_csv
+from tests._helpers import (
+    COMPLETE,
+    COMPLETE_B,
+    LABELS,
+    after_call,
+    project_files,
+    raw_mapping,
+    write_csv,
+)
 
 ISD_DIR = Path(isd.__file__).parent.parent / "_data" / "datasets" / "isd"
 SUBSET_CSV = ISD_DIR / "subset-v1.0.csv"
@@ -368,15 +376,13 @@ def test_a_raw_file_changed_while_it_is_read_is_refused(root, small, monkeypatch
     add_dataset(root, "small", small, _mapping())
     raw = root / "datasets" / "small" / "raw" / "small.csv"
     listed = hash_file(raw)
-    read = survey_read.read_text_table  # the parse the change must follow
 
-    def read_then_edit(*args, **kwargs):
-        table = read(*args, **kwargs)
+    def edit() -> None:
         with raw.open("ab") as handle:
             handle.write(b"\n")
-        return table
 
-    monkeypatch.setattr(survey_read, "read_text_table", read_then_edit)
+    # The file is edited once the parse has read it.
+    after_call(monkeypatch, survey_read, "read_text_table", edit)
     with pytest.raises(DataIntegrityError, match=re.escape(repr(str(raw)))) as err:
         open_dataset(root, "small")
     assert listed in str(err.value)
@@ -386,23 +392,12 @@ def test_a_raw_file_changed_while_it_is_read_is_refused(root, small, monkeypatch
 @pytest.mark.parametrize("restored", [False, True], ids=["rewritten", "rewritten-then-restored"])
 def test_an_export_rewritten_while_it_is_parsed_is_refused(root, small, monkeypatch, restored):
     exported = small.read_bytes()
-    parse = survey_read.read_text_table
-    survey = _project._read_survey  # noqa: SLF001  # the read whose end the restore follows
-
-    def parse_then_rewrite(*args, **kwargs):
-        # Another program finishes writing the export while the first version is parsed.
-        table = parse(*args, **kwargs)
-        small.write_bytes(exported + f"r4,B,fourth,{COMPLETE_B}\n".encode())
-        return table
-
-    def read_then_restore(*args, **kwargs):
-        read = survey(*args, **kwargs)
-        if restored:
-            small.write_bytes(exported)
-        return read
-
-    monkeypatch.setattr(survey_read, "read_text_table", parse_then_rewrite)
-    monkeypatch.setattr(_project, "_read_survey", read_then_restore)
+    rewritten = exported + f"r4,B,fourth,{COMPLETE_B}\n".encode()
+    # Another program finishes writing the export while the first version is parsed; when
+    # ``restored``, it writes the first version back once the read is done.
+    after_call(monkeypatch, survey_read, "read_text_table", lambda: small.write_bytes(rewritten))
+    if restored:
+        after_call(monkeypatch, _project, "_read_survey", lambda: small.write_bytes(exported))
     before = project_files(root)
     with pytest.raises(DataIntegrityError, match=re.escape(repr(str(small)))) as err:
         add_dataset(root, "small", small, _mapping())

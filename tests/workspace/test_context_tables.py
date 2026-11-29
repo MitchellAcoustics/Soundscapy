@@ -18,17 +18,23 @@ from soundscapy.errors import (
 )
 from soundscapy.provenance import hash_file
 from soundscapy.survey import context
-from soundscapy.survey.context import join_context
 from soundscapy.survey.mapping import SurveyMapping
 from soundscapy.workspace import (
     add_dataset,
     add_table,
     context_table,
     init_project,
-    open_dataset,
 )
 from soundscapy.workspace._store import read_project
-from tests._helpers import COMPLETE, COMPLETE_B, LABELS, project_files, raw_mapping, write_csv
+from tests._helpers import (
+    COMPLETE,
+    COMPLETE_B,
+    LABELS,
+    location_cities,
+    project_files,
+    raw_mapping,
+    write_csv,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -56,11 +62,6 @@ def _table(tmp_path: Path, text: str = LOCATIONS, *, name: str = "sites.csv") ->
     return path
 
 
-def _cities(root: Path) -> list[str]:
-    table = context_table(root, "small", "location")
-    return join_context(open_dataset(root, "small"), table, "location").frame["city"].tolist()
-
-
 def test_add_table_stores_the_table_and_records_its_hash(root, tmp_path):
     source = _table(tmp_path)
     add_table(root, "small", "location", source)
@@ -74,7 +75,7 @@ def test_add_table_stores_the_table_and_records_its_hash(root, tmp_path):
 
 def test_the_stored_table_joins_onto_the_reopened_survey(root, tmp_path):
     add_table(root, "small", "location", _table(tmp_path))
-    assert _cities(root) == ["Venice", "London", "Venice"]
+    assert location_cities(root) == ["Venice", "London", "Venice"]
 
 
 def test_a_changed_table_is_refused(root, tmp_path):
@@ -124,7 +125,7 @@ def test_overwrite_replaces_the_table_leaving_one_file_for_the_level(root, tmp_p
     assert [path.name for path in folder.iterdir()] == ["location.tsv"]
     assert context_table(root, "small", "location") == folder / "location.tsv"
     assert read_project(root).datasets["small"].context == {"location": hash_file(tsv)}
-    assert _cities(root) == ["Rome", "Paris", "Rome"]
+    assert location_cities(root) == ["Rome", "Paris", "Rome"]
 
 
 def test_a_table_without_the_key_column_is_refused(root, tmp_path):

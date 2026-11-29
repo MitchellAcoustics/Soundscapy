@@ -427,12 +427,6 @@ def test_an_edited_registered_circumplex_stops_open_dataset(root):
     assert "register_circumplex" in err.value.hint
 
 
-def _sites(folder: Path) -> Path:
-    path = folder / "sites.csv"
-    path.write_bytes(b"site,room\nA,library\n")
-    return path
-
-
 @pytest.mark.parametrize(
     "call",
     [
@@ -444,7 +438,12 @@ def _sites(folder: Path) -> Path:
             id="add_dataset",
         ),
         pytest.param(
-            lambda root, folder: add_table(root, "indoor", "location", _sites(folder)),
+            lambda root, folder: add_table(
+                root,
+                "indoor",
+                "location",
+                write_csv(folder, "site,room", "A,library", name="sites.csv"),
+            ),
             id="add_table",
         ),
     ],

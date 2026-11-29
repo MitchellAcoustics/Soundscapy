@@ -20,13 +20,7 @@ from typing import TYPE_CHECKING, Any, Final, get_args
 from soundscapy._frames import columns_float, frame_hash, numpy_column, read_parquet
 from soundscapy._model import _UNSET, FrozenModel, _Unset, validate
 from soundscapy.distribution.coordinates import Coordinates
-from soundscapy.errors import (
-    DataIntegrityError,
-    DataReferenceError,
-    FileFormatError,
-    ProjectFormatError,
-    RunExistsError,
-)
+from soundscapy.errors import DataReferenceError, ProjectFormatError, RunExistsError
 from soundscapy.projection.project import ProjectionSettings, _project
 from soundscapy.provenance import check_digest
 from soundscapy.tables import Table
@@ -44,11 +38,11 @@ from soundscapy.workspace._project import _dataset, open_dataset
 from soundscapy.workspace._records import ResultKind, RunSidecar
 from soundscapy.workspace._saving import prepare_run, settings_model, stage_run
 from soundscapy.workspace._store import (
-    check_not_changing,
     parse_json,
     read_checked,
     read_project,
     read_project_for_change,
+    reading_listed,
     transaction,
 )
 
@@ -468,15 +462,12 @@ def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
     """Return a listed run's stored name, sidecar and table, once their hashes check."""
     manifest = read_project(root)
     run = listed_name(root, name, manifest.runs, what="run")
-    try:
+    # A change moves a run's folder whole: one that did not finish can leave it aside, or the
+    # new one in while the manifest lists the old one's sidecar; one committed while the run
+    # is read can move it as a file is read, or replace the table, with other columns, after
+    # its sidecar was read.
+    with reading_listed(root, manifest):
         sidecar, frame = _saved(root, run, manifest.runs[run])
-    except (ProjectFormatError, DataIntegrityError, FileFormatError) as err:
-        # A change moves a run's folder whole: one that did not finish can leave it aside,
-        # or the new one in while the manifest lists the old one's sidecar; one committed
-        # while the run is read can move it as a file is read, or replace the table, with
-        # other columns, after its sidecar was read.
-        check_not_changing(root, manifest, found=str(err))
-        raise
     return run, sidecar, frame
 
 
@@ -494,10 +485,7 @@ def _saved(root: Path, run: str, listed: RunEntry) -> tuple[RunSidecar, pd.DataF
         msg += f"sidecars; a run's folder holds exactly one of {names}"
         raise ProjectFormatError(msg)
     sidecar_path = root / run_file(run, kinds[0], ".json")
-    try:
-        data = read_checked(sidecar_path, listed.sidecar_hash, what="sidecar")
-    except DataIntegrityError as err:
-        raise DataIntegrityError(str(err), hint=_CHANGED_HINT) from err
+    data = read_checked(sidecar_path, listed.sidecar_hash, what="sidecar", hint=_CHANGED_HINT)
     sidecar = parse_json(data, RunSidecar, what=f"sidecar {os.fspath(sidecar_path)!r}")
     table_path = root / run_file(run, kinds[0], ".parquet")
     try:

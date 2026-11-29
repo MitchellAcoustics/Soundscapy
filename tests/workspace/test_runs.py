@@ -43,7 +43,7 @@ from soundscapy.workspace import (
 )
 from soundscapy.workspace._records import RunEntry, RunSidecar
 from soundscapy.workspace._store import read_project, write_manifest
-from tests._helpers import assert_coordinates_equal, assert_table_equal
+from tests._helpers import assert_coordinates_equal, assert_put_back, assert_table_equal
 
 # A run saved by save_run under pandas 3.1 and pyarrow 26: the ISD rows 6, 109 and 1215
 # (one each from CamdenTown, EustonTap and CampoPrincipe) joined with a location table that
@@ -292,10 +292,7 @@ def test_an_overwrite_whose_old_files_are_locked_keeps_the_old_run(
         save_run(root, "isd", isd_coords, overwrite=True)
     # The old run's files are as they were. The change, put back, wrote the manifest again,
     # listing what it listed, one revision on.
-    after = _snapshot(root)
-    assert after.pop("manifest.json") != before.pop("manifest.json")
-    assert after == before
-    assert read_project(root) == manifest.model_copy(update={"revision": manifest.revision + 1})
+    assert_put_back(root, before, manifest)
 
 
 # --- What reading checks ------------------------------------------------------------------------

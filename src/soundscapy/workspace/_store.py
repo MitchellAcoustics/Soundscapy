@@ -42,7 +42,12 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final
 
 from soundscapy._model import M, from_toml, parse_toml, validate
-from soundscapy.errors import OutputFileLockedError, ProjectFormatError
+from soundscapy.errors import (
+    DataIntegrityError,
+    FileFormatError,
+    OutputFileLockedError,
+    ProjectFormatError,
+)
 from soundscapy.provenance import check_digest, hash_bytes, hash_file
 from soundscapy.workspace._io import locked_as, replacing
 from soundscapy.workspace._layout import MANIFEST_FILE, PROJECT_FILE, STAGING
@@ -54,13 +59,12 @@ if TYPE_CHECKING:
 __all__ = [
     "Transaction",
     "check_not_changing",
-    "interrupted_change",
     "parse_json",
     "read_checked",
-    "read_json",
     "read_project",
     "read_project_for_change",
     "read_toml",
+    "reading_listed",
     "transaction",
     "write_manifest",
     "write_text",
@@ -152,43 +156,39 @@ def read_project_for_change(project: str | os.PathLike[str]) -> Manifest:
     """
     root = Path(project)
     manifest = read_project(root)
-    staging = root / STAGING
-    if staging.is_dir():
-        for leftover in sorted(staging.iterdir()):
-            if (leftover / _JOURNAL).is_file():
-                _settle(root, leftover)
-                manifest = _manifest(root)  # one revision on, if it was put back
-            # A part that cannot be deleted now has no journal, so a later change deletes it.
-            shutil.rmtree(leftover, ignore_errors=True)
-        with contextlib.suppress(OSError):  # not empty: a part a later change deletes
-            staging.rmdir()
+    for leftover in _staging_folders(root):
+        if (leftover / _JOURNAL).is_file():
+            _settle(root, leftover)
+            manifest = _manifest(root)  # one revision on, if it was put back
+        # A part that cannot be deleted now has no journal, so a later change deletes it.
+        shutil.rmtree(leftover, ignore_errors=True)
+    with contextlib.suppress(OSError):  # gone, or not empty: a part a later change deletes
+        (root / STAGING).rmdir()
     return manifest
 
 
-def interrupted_change(root: Path) -> Path | None:
+def _staging_folders(root: Path) -> list[Path]:
+    """Return the project's staging folders, by name; none when ``.staging`` is not there.
+
+    A change that finishes deletes its staging folder, and ``.staging`` with it once it is
+    empty, so a reader may find it gone as it lists it.
+    """
+    try:
+        return sorted((root / STAGING).iterdir())
+    except (FileNotFoundError, NotADirectoryError):  # none, or the last change just deleted it
+        return []
+
+
+def _interrupted_change(root: Path) -> Path | None:
     """Return the staging folder of a change to the project that did not finish, if any.
 
     A staging folder holding a journal belongs to a change that began its commit and has
     not finished it: one a killed process left, or one another process is committing now.
-    A change that finishes deletes its staging folder, and ``.staging`` with it once it is
-    empty; one deleted as it is looked at holds no journal.
-
-    Parameters
-    ----------
-    root : pathlib.Path
-        The project folder.
-
-    Returns
-    -------
-    pathlib.Path or None
-        The first such folder, by name; ``None`` when there is none.
+    One deleted as it is looked at holds no journal. ``None`` when there is none; otherwise
+    the first such folder, by name.
     """
-    try:
-        folders = sorted((root / STAGING).iterdir())
-    except (FileNotFoundError, NotADirectoryError):  # none, or the last change just deleted it
-        return None
     # is_file is False for a folder deleted since it was listed.
-    journaled = (folder for folder in folders if (folder / _JOURNAL).is_file())
+    journaled = (folder for folder in _staging_folders(root) if (folder / _JOURNAL).is_file())
     return next(journaled, None)
 
 
@@ -222,7 +222,7 @@ def check_not_changing(root: Path, manifest: Manifest, *, found: str) -> None:
         it. Also if the manifest is no longer ``manifest``: the message says the project
         changed while it was being read, and the hint says to read it again.
     """
-    folder = interrupted_change(root)
+    folder = _interrupted_change(root)
     if folder is not None:
         msg = f"{found}; a change to the project {os.fspath(root)!r} did not finish, or "
         msg += "another process is still writing it, and its staging folder "
@@ -236,40 +236,48 @@ def check_not_changing(root: Path, manifest: Manifest, *, found: str) -> None:
         raise ProjectFormatError(msg, hint="read it again")
 
 
+@contextlib.contextmanager
+def reading_listed(root: Path, manifest: Manifest) -> Generator[None, None, None]:
+    """Report what a reader meets reading the files ``manifest`` lists as a change, if it is one.
+
+    A reader reads the files the manifest lists, and checks them against it, in this
+    block. A ``ProjectFormatError``, ``DataIntegrityError`` or ``FileFormatError`` raised in
+    it goes through ``check_not_changing`` first, with its message as ``found``, and is
+    raised as itself only when no change explains it.
+
+    Parameters
+    ----------
+    root : pathlib.Path
+        The project folder.
+    manifest : Manifest
+        The manifest the reader read.
+
+    Raises
+    ------
+    ProjectFormatError
+        As ``check_not_changing`` raises it, when a change explains the error raised in the
+        block; otherwise that error is raised.
+    """
+    try:
+        yield
+    except (DataIntegrityError, FileFormatError, ProjectFormatError) as err:
+        check_not_changing(root, manifest, found=str(err))
+        raise
+
+
 def _manifest(root: Path) -> Manifest:
+    return _read_manifest(root)[0]
+
+
+def _read_manifest(root: Path) -> tuple[Manifest, bytes]:
+    """Return the manifest and the bytes it was read from; ``ProjectFormatError`` if not one."""
     path = root / MANIFEST_FILE
     what = f"manifest {os.fspath(path)!r}"
     if not path.is_file():
         msg = f"the project has no manifest: {what} does not exist"
         raise ProjectFormatError(msg)
-    return read_json(path, Manifest, what=what)
-
-
-def read_json(path: Path, model: type[M], *, what: str) -> M:
-    """Read a JSON file the workspace wrote, such as the manifest, into its model.
-
-    Parameters
-    ----------
-    path : pathlib.Path
-        The file.
-    model : type[FrozenModel]
-        The model its contents validate into.
-    what : str
-        What the file is, naming it, such as ``"manifest '/study/manifest.json'"``; it
-        starts the message.
-
-    Returns
-    -------
-    FrozenModel
-        An instance of ``model``.
-
-    Raises
-    ------
-    ProjectFormatError
-        If the file is missing (the message says the project lacks a file its manifest
-        lists), not UTF-8 text, not valid JSON, or not a valid ``model``.
-    """
-    return parse_json(_bytes(path, what), model, what=what)
+    data = _bytes(path, what)
+    return parse_json(data, Manifest, what=what), data
 
 
 def parse_json(data: bytes, model: type[M], *, what: str) -> M:
@@ -338,18 +346,19 @@ def _text(path: Path, what: str) -> str:
     return _decoded(_bytes(path, what), what)
 
 
-def _bytes(path: Path, what: str) -> bytes:
-    """Return a project file's bytes; ``ProjectFormatError`` if it is missing.
+def _bytes(
+    path: Path, what: str, *, hint: str = "restore the file from a copy of the project"
+) -> bytes:
+    """Return a project file's bytes; ``ProjectFormatError``, carrying ``hint``, if it is missing.
 
-    A missing file is reported as one the manifest lists, as ``read_checked`` reports it,
-    so a reader that meets a file a change moved hands ``check_not_changing`` a
-    ``ProjectFormatError``, never an ``OSError``.
+    A missing file is reported as one the manifest lists, so a reader that meets a file a
+    change moved hands ``check_not_changing`` a ``ProjectFormatError``, never an ``OSError``.
     """
     try:
         return path.read_bytes()
     except FileNotFoundError as err:
         msg = f"{what} is missing: the project lacks a file its manifest lists"
-        raise ProjectFormatError(msg, hint="restore the file from a copy of the project") from err
+        raise ProjectFormatError(msg, hint=hint) from err
 
 
 def _decoded(data: bytes, what: str) -> str:
@@ -398,7 +407,7 @@ def write_manifest(root: Path, manifest: Manifest) -> None:
     write_text(root / MANIFEST_FILE, json_text(manifest))
 
 
-def read_checked(path: Path, expected: str, *, what: str) -> bytes:
+def read_checked(path: Path, expected: str, *, what: str, hint: str = "") -> bytes:
     """Read a frozen file and check its bytes against the hash recorded for it.
 
     Parameters
@@ -409,6 +418,8 @@ def read_checked(path: Path, expected: str, *, what: str) -> bytes:
         The ``h1`` hash recorded when the file was added.
     what : str
         What the file is, such as ``"raw file"``; it starts the message.
+    hint : str, optional
+        What to try next when the bytes' hash is not ``expected``, carried by the error.
 
     Returns
     -------
@@ -421,16 +432,13 @@ def read_checked(path: Path, expected: str, *, what: str) -> bytes:
         If the file does not exist: the project lacks a file its manifest lists. The message
         names it.
     DataIntegrityError
-        If the bytes' hash is not ``expected``; the message names the file and both hashes.
+        If the bytes' hash is not ``expected``; the message names the file and both hashes,
+        and the error carries ``hint``.
     """
     named = f"{what} {os.fspath(path)!r}"
-    try:
-        data = path.read_bytes()
-    except FileNotFoundError as err:
-        msg = f"{named} is missing: the project lacks a file its manifest lists"
-        hint = "restore the file from a copy of the project, or add it to the project again"
-        raise ProjectFormatError(msg, hint=hint) from err
-    check_digest(hash_bytes(data), expected, what=named)
+    restore = "restore the file from a copy of the project, or add it to the project again"
+    data = _bytes(path, named, hint=restore)
+    check_digest(hash_bytes(data), expected, what=named, hint=hint)
     return data
 
 
@@ -597,7 +605,7 @@ class Transaction:
             failure to put things back added to it as a note.
         """
         root = self._root
-        other = interrupted_change(root)
+        other = _interrupted_change(root)
         if other is not None:
             msg = f"cannot commit a change to {os.fspath(root)!r}: another change to it did "
             msg += "not finish, or is being committed, and its staging folder "
@@ -613,9 +621,11 @@ class Transaction:
         )
         # One revision on, so the manifest this commit writes differs from the one it
         # replaces even when both list the same files: that is how settling tells it landed.
-        text = json_text(_next_revision(root, manifest))
+        # The journal records the hash of the bytes the revision was read from.
+        current, replaced_bytes = _read_manifest(root)
+        numbered = _numbered(manifest, after=current)
         journal = {
-            "manifest_hash": _manifest_hash(root),
+            "manifest_hash": hash_bytes(replaced_bytes),
             "moved_in": [str(relpath) for relpath in self._staged],
             "moved_aside": [str(relpath) for relpath in moved_aside],
             "created": [str(folder) for folder in created],
@@ -630,18 +640,15 @@ class Transaction:
                 (root / folder).mkdir()
             for relpath in self._staged:
                 _move(self._new / relpath, root / relpath, named=root / relpath)
-            write_text(root / MANIFEST_FILE, text)
+            write_manifest(root, numbered)
         except BaseException as err:
-            undo_failed: OutputFileLockedError | None = None
             try:
                 _settle(root, self._folder, cause=err)
             except OutputFileLockedError as failed:
                 if isinstance(err, Exception):
                     raise
-                undo_failed = failed
-            if undo_failed is not None:
                 # An interrupt stays the interrupt, so the program stops as it was asked to.
-                err.add_note(f"{undo_failed} ({undo_failed.hint})")
+                err.add_note(f"{failed} ({failed.hint})")
             raise
         # Committed: without its journal, the folder holds only old copies that may go. A
         # journal that cannot be deleted stays, and the next change settles it as landed.
@@ -686,14 +693,9 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
     """Put back the commit that ``folder``'s journal describes unless it landed; drop the journal.
 
     The commit landed if and only if the manifest no longer has the hash the journal
-    recorded: every commit writes a manifest one revision on, and so does putting one
-    back, once it is done. Unless it landed, each staged file or folder that reached the
-    project goes back into the staging folder, each folder the commit created is removed,
-    and each old copy goes back to its place, every step tried even when one fails. Then
-    the manifest is written again, listing what it listed, one revision on, before the
-    journal goes: a reader that met a file while the change had it out of place finds the
-    journal, or a manifest other than the one it read, so it does not report an edit. A
-    commit that landed needs nothing moved.
+    recorded. Unless it landed, ``_put_back`` moves everything back; then the manifest is
+    written again, listing what it listed, one revision on, before the journal goes (see
+    the module docstring). A commit that landed needs nothing moved.
 
     Raises
     ------
@@ -705,11 +707,12 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
     """
     journal_path = folder / _JOURNAL
     journal = json.loads(journal_path.read_text(encoding="utf-8"))
-    if _manifest_hash(root) == journal["manifest_hash"]:
+    if hash_file(root / MANIFEST_FILE) == journal["manifest_hash"]:
         failures = _put_back(root, folder, journal)
         if not failures:
             try:
-                write_manifest(root, _next_revision(root, _manifest(root)))
+                current = _manifest(root)
+                write_manifest(root, _numbered(current, after=current))
             except OSError as err:  # disk full, or the manifest open in another program
                 failures.append(err)
         if failures:
@@ -757,14 +760,9 @@ def _put_back(root: Path, folder: Path, journal: dict[str, Any]) -> list[OSError
     return failures
 
 
-def _next_revision(root: Path, manifest: Manifest) -> Manifest:
-    """Return ``manifest`` numbered one revision on from the manifest ``root`` now has."""
-    return manifest.model_copy(update={"revision": _manifest(root).revision + 1})
-
-
-def _manifest_hash(root: Path) -> str:
-    """Return the ``h1`` hash of the project's ``manifest.json`` as it now is."""
-    return hash_file(root / MANIFEST_FILE)
+def _numbered(manifest: Manifest, *, after: Manifest) -> Manifest:
+    """Return ``manifest`` numbered one revision on from ``after``, the manifest it replaces."""
+    return manifest.model_copy(update={"revision": after.revision + 1})
 
 
 def _missing_folders(root: Path, relpath: PurePosixPath) -> list[PurePosixPath]:

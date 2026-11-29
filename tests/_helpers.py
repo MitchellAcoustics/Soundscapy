@@ -18,16 +18,21 @@ from soundscapy.instrument.lookup import Instruments, read_circumplex
 from soundscapy.instrument.scale import Scale
 from soundscapy.projection.project import ProjectionSettings
 from soundscapy.provenance import hash_file
+from soundscapy.survey.context import join_context
 from soundscapy.survey.mapping import _read_mapping
 from soundscapy.survey.quality import QualitySettings
 from soundscapy.survey.read import ReadOptions, _read_survey, resolve_import_settings
+from soundscapy.workspace import context_table, open_dataset
+from soundscapy.workspace._store import read_project
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
+    from types import ModuleType
 
     from soundscapy.distribution.coordinates import Coordinates
     from soundscapy.survey.read import Survey
     from soundscapy.tables import Table
+    from soundscapy.workspace._records import Manifest
 
 # The synthetic indoor circumplex (PRD FR-2.0) and the survey and mapping that use it.
 INDOOR = Path(__file__).parent / "fixtures" / "indoor"
@@ -122,6 +127,52 @@ def project_files(root: Path) -> dict[str, bytes | None]:
         if relpath.split("/")[0] != ".staging":
             out[relpath] = path.read_bytes() if path.is_file() else None
     return out
+
+
+def one_revision_on(manifest: Manifest) -> Manifest:
+    """``manifest`` as the next write of it numbers it: the same lists, one revision on."""
+    return manifest.model_copy(update={"revision": manifest.revision + 1})
+
+
+def assert_put_back(root: Path, before: dict[str, bytes | None], manifest: Manifest) -> None:
+    """A change was put back: the files are ``before``'s, the manifest ``manifest`` one on.
+
+    ``before`` is ``project_files`` as the change found the project, and ``manifest`` its
+    manifest then. Putting a change back writes the manifest again, listing what it listed,
+    so that a reader that met a file while the change had it out of place sees the project
+    changed.
+    """
+    after, files = project_files(root), dict(before)
+    assert after.pop("manifest.json") != files.pop("manifest.json")
+    assert after == files
+    assert read_project(root) == one_revision_on(manifest)
+    assert not (root / ".staging").exists()
+
+
+def after_call(
+    monkeypatch: pytest.MonkeyPatch, module: ModuleType, step: str, action: Callable[[], object]
+) -> None:
+    """Run ``action`` once, when the next call of ``module.step`` has returned.
+
+    ``step`` is a function ``module`` calls, patched for one call: ``action`` runs once the
+    real one has returned, before its caller goes on with what it returned, as when another
+    program writes a file, or another process commits a change, in between.
+    """
+    real = getattr(module, step)
+
+    def then_act(*args, **kwargs):
+        returned = real(*args, **kwargs)
+        monkeypatch.setattr(module, step, real)  # one call only
+        action()
+        return returned
+
+    monkeypatch.setattr(module, step, then_act)
+
+
+def location_cities(root: Path) -> list[str]:
+    """The ``city`` of each response of the dataset ``small``, joined from its location table."""
+    table = context_table(root, "small", "location")
+    return join_context(open_dataset(root, "small"), table, "location").frame["city"].tolist()
 
 
 def projection_settings(coords: Coordinates) -> ProjectionSettings:
