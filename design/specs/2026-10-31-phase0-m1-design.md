@@ -1204,11 +1204,11 @@ which is why the integrity error is `DataIntegrityError` (not `IntegrityError`, 
 | `DataIntegrityError` | ValueError | a hash does not match (names both hashes) |
 | `HashSchemeError` | ValueError | unknown hash prefix |
 | `DownloadError` | OSError | HTTP or connection failure |
-| `ProjectFormatError` | ValueError | project files missing, malformed or of an unknown format version. Amended at S4 code review (applied 2026-11-29): also a change to the project that did not finish, met by a reader whose file disagrees with the manifest or is missing, or by another change's commit; and a change another process committed while a reader read the project (§6.18) |
+| `ProjectFormatError` | ValueError | project files missing, malformed or of an unknown format version. Amended at S4 code review (applied 2026-11-29): also a change to the project that did not finish, met by a reader whose file disagrees with the manifest or is missing, or by another change's commit; and a change another process committed while a reader read the project (§6.18). Amended at S4 final review (applied 2026-11-29): also a commit whose project was changed, by a change committed or put back, since the change read it (§6.18) |
 | `RunExistsError` | FileExistsError | `save_run` without `overwrite=True` |
 | `ProjectEntryExistsError` | FileExistsError | the project already holds the entry being added: a dataset name, a context table's level (`add_table` without `overwrite=True`) or a registered angle set or circumplex label with other bytes; also a registered name that soundscapy ships, or one equal to a registered name after case-folding but spelled otherwise, and, at lookup, a registered label that the installed soundscapy also ships (§6.18). Amended at S4 plan review (applied 2026-11-28) |
 | `OutputFileExistsError` | FileExistsError | `export` or `export_run` without `overwrite=True` onto an existing file, or onto a parquet target whose `<stem>.json` exists (§6.16). Amended at S4 plan review (applied 2026-11-28) |
-| `OutputFileLockedError` | PermissionError | the target file is open elsewhere (hint: close it in Excel). Amended at S4 plan review (applied 2026-11-28): also a read-only target, refused on every system before anything is moved, and any project file a change cannot move or replace |
+| `OutputFileLockedError` | PermissionError | the target file is open elsewhere (hint: close it in Excel). Amended at S4 plan review (applied 2026-11-28): also a read-only target, refused on every system before anything is moved, and any project file a change cannot move or replace. Amended at S4 final review (applied 2026-11-29): also a staging folder's journal that cannot be deleted once its change is settled (§6.18) |
 
 | Warning | Fires |
 |---|---|
@@ -2432,9 +2432,14 @@ copies are deleted. Otherwise what was moved in goes back out and the old copies
 Putting a change back, at once after a failure or by the next change after a kill, changes
 nothing the manifest lists: once the files are as it lists them, the manifest is written again,
 one revision on, before the journal is deleted; if that write fails too, the journal stays and
-the next change finishes. A staging folder without a journal moved nothing, and is deleted. A
-commit refuses with `ProjectFormatError`, before it moves anything, while another staging folder
-holds a journal. Readers never settle, since a reader may run while another process commits.
+the next change finishes. If the journal cannot be deleted once its change is settled,
+`OutputFileLockedError` names the staging folder that keeps it, and the next change deletes it.
+A staging folder without a journal moved nothing, and is deleted. A commit refuses with
+`ProjectFormatError`, before it writes its journal, while another staging folder holds a
+journal, or when `manifest.json` is no longer at the revision of the manifest the change was
+built from (the one its settling read returned): another change was committed or put back
+since this one read the project, and the hint says to make the change again. Readers never
+settle, since a reader may run while another process commits.
 They trust only what the manifest lists, and check what records hashes of its own against it:
 `dataset.toml` must give the raw file the manifest's hash and hold the manifest's context tables
 with their hashes, and a run's sidecar must have the bytes whose hash the manifest lists, and
@@ -2449,13 +2454,19 @@ to read it again. Otherwise it is an edit: `DataIntegrityError` naming the file 
 for a missing file `ProjectFormatError` naming it, and for a run's table that is not the parquet
 its sidecar lists `FileFormatError` naming it. A file or folder the manifest does not list is
 ignored, and replaced by the next write of that name. One process writes to a project at a
-time; M1 has no lock. Amended at S4 code review (applied 2026-11-29): the next change settles an
+time; M1 has no lock, so two writers whose commits overlap in time are not always caught.
+Amended at S4 code review (applied 2026-11-29): the next change settles an
 interrupted one before it reads the project, not as it commits, and readers check `dataset.toml`
 against the manifest; the manifest records a revision, written again whenever a change is
 committed or put back, so a commit landed exactly when `manifest.json` no longer has the
 recorded hash, and it lists each run's sidecar hash; and readers report a listed file that is
 missing or replaced during a change, or a change committed or put back while they read, as a
-change.
+change. Amended at S4 final review (applied 2026-11-29): a commit also refuses when
+`manifest.json` is no longer at the revision of the manifest the change was built from, so a
+change committed or put back since this one read the project is not dropped from the listing
+unless the two commits overlap in time; and a journal that cannot be deleted once its change is settled raises
+`OutputFileLockedError` naming its staging folder, an interrupt that stopped the commit
+staying the interrupt, with the failure added to it as a note.
 
 **Frozen and editable files.** Frozen, and hash-checked whenever they are used, with
 `DataIntegrityError` naming the file and both hashes: raw files, context tables, registered

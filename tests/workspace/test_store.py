@@ -167,13 +167,26 @@ def test_a_commit_puts_every_staged_change_in_place_and_lists_it(project):
 
 
 def test_a_commit_numbers_its_manifest_one_on_from_the_one_it_replaces(project):
+    manifest = read_project_for_change(project)
     # init_project wrote revision 0, and the fixture committed one change.
-    assert _manifest(project).revision == 1
+    assert manifest.revision == 1
     with transaction(project) as txn:
         txn.stage_file(_REGISTERED).write_text("registered", encoding="utf-8")
-        # The caller's manifest may carry any revision: the commit numbers what it writes.
-        txn.commit(_manifest(project).model_copy(update={"revision": 7}))
+        txn.commit(manifest)
     assert _manifest(project).revision == 2
+
+
+def test_a_commit_built_from_a_manifest_at_another_revision_is_refused(project):
+    before = project_files(project)
+    with transaction(project) as txn:
+        txn.stage_file(_REGISTERED).write_text("registered", encoding="utf-8")
+        # Built from revision 7, while the project's manifest is at 1: it changed since.
+        with pytest.raises(ProjectFormatError, match="changed since this change read it") as err:
+            txn.commit(_manifest(project).model_copy(update={"revision": 7}))
+    assert "make the change again" in err.value.hint
+    # Refused before its journal: nothing of the change moved, and its folder is gone.
+    assert project_files(project) == before
+    assert not (project / ".staging").exists()
 
 
 def test_an_error_after_staging_leaves_the_project_as_it_was(project):
@@ -192,18 +205,25 @@ def _disk_full() -> OSError:
 
 
 def _manifest_refused(
-    root: Path, error: Callable[[], BaseException] = _disk_full, *, locked: Path | None = None
+    root: Path,
+    error: Callable[[], BaseException] = _disk_full,
+    *,
+    locked: Path | None = None,
+    once: bool = False,
 ) -> Callable[[object, object], None]:
     """``os.replace`` as it runs when replacing ``root``'s manifest raises ``error()``.
 
     By default the disk is full. With ``locked``, every move onto that path is refused too,
-    as a file open in another program is on Windows.
+    as a file open in another program is on Windows. With ``once``, only the first replace
+    of the manifest fails, so putting the change back can write it again.
     """
     replace = os.replace
     manifest = os.fspath(root / "manifest.json")
+    refused: list[object] = []
 
     def refusing(source, destination):
-        if os.fspath(destination) == manifest:
+        if os.fspath(destination) == manifest and not (once and refused):
+            refused.append(destination)
             raise error()
         if locked is not None and os.fspath(destination) == os.fspath(locked):
             raise PermissionError(errno.EACCES, "Permission denied", os.fspath(locked))
@@ -330,6 +350,17 @@ def test_a_commit_killed_part_way_is_put_back_by_the_next_change(project):
     _assert_changes_committed(project, one_revision_on(manifest))
 
 
+def test_a_change_reads_the_manifest_that_putting_back_a_killed_one_wrote(project):
+    manifest = _manifest(project)
+    _interrupted(project, lambda: _commit_changes(project), at=_DATASET_FILE)
+    # Settling puts the killed change back and writes the manifest again, one revision on.
+    # The change builds on that manifest, not on the one read before settling, which a
+    # commit would refuse as no longer the project's.
+    settled = read_project_for_change(project)
+    assert settled == read_project(project)
+    assert settled == one_revision_on(manifest)
+
+
 def test_a_commit_interrupted_after_its_manifest_is_replaced_keeps_the_change(project, monkeypatch):
     manifest = _manifest(project)
     replace = os.replace
@@ -401,6 +432,63 @@ def test_a_landed_commit_whose_journal_cannot_be_deleted_returns_keeping_the_cha
     # change and deletes the folder with the old copies.
     read_project_for_change(project)
     _assert_changes_committed(project, manifest)
+
+
+def test_a_change_that_cannot_delete_a_landed_commits_journal_names_its_staging_folder(
+    project, monkeypatch
+):
+    manifest = _manifest(project)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", _journal_locked(Path.unlink))
+        _commit_changes(project)  # it lands, and its journal stays
+        [leftover] = (project / ".staging").iterdir()
+        # The next change finds the commit landed, but cannot delete its journal either.
+        with pytest.raises(OutputFileLockedError, match=re.escape(repr(str(leftover)))) as err:
+            read_project_for_change(project)
+    assert isinstance(err.value.__cause__, PermissionError)
+    assert "next change" in err.value.hint
+    # The project lists the landed change, and the journal waits for the next change.
+    assert _manifest(project) == one_revision_on(_next(manifest))
+    assert (leftover / "journal.json").is_file()
+    read_project_for_change(project)
+    _assert_changes_committed(project, manifest)
+
+
+@pytest.mark.parametrize(
+    ("error", "raised"),
+    [(_disk_full, OutputFileLockedError), (KeyboardInterrupt, KeyboardInterrupt)],
+    ids=["disk-full", "interrupt"],
+)
+def test_a_put_back_whose_journal_cannot_be_deleted_names_its_staging_folder(
+    project, monkeypatch, error, raised
+):
+    before = project_files(project)
+    manifest = _manifest(project)
+    with monkeypatch.context() as patch:
+        # The commit is stopped at the manifest, and is put back in full: the manifest is
+        # written again. Only its journal cannot be deleted, as when another program holds
+        # it open on Windows.
+        patch.setattr(os, "replace", _manifest_refused(project, error, once=True))
+        patch.setattr(Path, "unlink", _journal_locked(Path.unlink))
+        with pytest.raises(raised) as err:
+            _commit_changes(project)
+    [leftover] = (project / ".staging").iterdir()
+    assert (leftover / "journal.json").is_file()
+    if isinstance(err.value, OutputFileLockedError):
+        assert repr(str(leftover)) in str(err.value)
+        assert "next change" in err.value.hint
+        assert isinstance(err.value.__cause__, OSError)
+        assert err.value.__cause__.errno == errno.ENOSPC  # chained to the error that started it
+    else:
+        # The program stops as the user asked; the note says where the journal is kept.
+        [note] = err.value.__notes__
+        assert repr(str(leftover)) in note
+    # Put back: the project lists what it listed, one revision on.
+    assert _manifest(project) == one_revision_on(manifest)
+    # That manifest no longer has the hash the journal recorded, so the next change only
+    # deletes the journal, and the folder with it.
+    read_project_for_change(project)
+    assert_put_back(project, before, manifest)
 
 
 def test_a_change_that_only_removes_files_is_put_back_if_killed_part_way(project):
@@ -1033,6 +1121,49 @@ def test_every_change_puts_back_an_interrupted_one_before_it_reads_the_project(
     with pytest.raises(refusal):
         change(study, tmp_path / "small.csv")
     assert_put_back(study, before, manifest)
+
+
+# --- Another change since this one read the project ----------------------------------------------
+
+
+@pytest.mark.parametrize("committed", [True, False], ids=["committed", "put-back"])
+def test_a_change_is_refused_when_another_was_committed_or_put_back_since_it_read_the_project(
+    study, monkeypatch, committed
+):
+    status = read_run(study, "small-status")
+    manifest = read_project(study)
+    meanwhile: dict[str, bytes | None] = {}
+
+    def other_change() -> None:
+        # Another process saves the run ``b`` in full once this change has read the project.
+        if committed:
+            save_run(study, "b", status)
+        else:
+            # Its commit fails at the manifest and is put back, writing the manifest again.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(os, "replace", _manifest_refused(study, once=True))
+                with pytest.raises(OSError, match="No space left"):
+                    save_run(study, "b", status)
+        meanwhile.update(project_files(study))
+
+    after_call(monkeypatch, _runs, "read_project_for_change", other_change)
+    with pytest.raises(ProjectFormatError, match="changed since this change read it") as err:
+        save_run(study, "a", status)
+    assert repr(str(study)) in str(err.value)
+    assert "make the change again" in err.value.hint
+    # Refused before anything of it moved: the project is as the other change left it.
+    assert project_files(study) == meanwhile
+    assert not (study / ".staging").exists()
+    refused = read_project(study)
+    if committed:
+        runs = {**manifest.runs, "b": refused.runs["b"]}
+        assert refused == one_revision_on(manifest).model_copy(update={"runs": runs})
+        assert read_run(study, "b").frame["ssp_response_id"].tolist() == ["r1", "r2"]
+    else:
+        assert refused == one_revision_on(manifest)
+    # Made again, the change builds on the project as it now is.
+    save_run(study, "a", status)
+    assert set(read_project(study).runs) == {*refused.runs, "a"}
 
 
 # --- Hash checks --------------------------------------------------------------------------------

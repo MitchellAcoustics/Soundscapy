@@ -281,8 +281,11 @@ def add_dataset(
     ProjectFormatError
         If ``project`` is not a project, or ``name`` is longer than 57 characters or breaks
         the name rule. Also if the registered circumplex file the mapping names is missing
-        (the message names it), or if another process commits a change to the project at
-        the same time, since one process writes to a project at a time.
+        (the message names it). Also if, as it commits, another change's journal waits in
+        the project's ``.staging`` folder, or a change was committed or put back since this
+        one read the project; nothing of this change is written. One process writes to a
+        project at a time, and M1 has no lock: two writers whose commits overlap in time
+        are not always caught.
     ProjectEntryExistsError
         If the project holds a dataset of that name, or registers the circumplex the
         mapping names under a label this soundscapy also ships.
@@ -305,8 +308,10 @@ def add_dataset(
         If a file in the project cannot be replaced because it is open in another program,
         including one that a change which did not finish left to be put back first. Also
         if the change cannot be put back in full once it failed, as when the manifest
-        cannot be written for lack of disk space: the message names the staging folder
-        that keeps its journal, which the next change finishes putting back.
+        cannot be written for lack of disk space, or if its journal, or that of a change
+        which did not finish, cannot be deleted once the change is settled: the message
+        names the staging folder that keeps the journal, which the next change finishes
+        putting back, or deletes.
     FileFormatError
         If the export's file name is one Windows cannot hold; the hint says to rename it.
     MappingError, FileFormatError, EncodingError, ColumnCollisionError
@@ -482,8 +487,11 @@ def add_table(
     ProjectFormatError
         If ``project`` is not a project; if the dataset's ``dataset.toml`` is missing or not
         a valid record; or if the registered circumplex file the mapping names is missing
-        (the message names the file). Also if another process commits a change to the
-        project at the same time, since one process writes to a project at a time.
+        (the message names the file). Also if, as it commits, another change's journal
+        waits in the project's ``.staging`` folder, or a change was committed or put back
+        since this one read the project; nothing of this change is written. One process
+        writes to a project at a time, and M1 has no lock: two writers whose commits overlap
+        in time are not always caught.
     SettingsError
         If ``level`` is neither ``"location"`` nor ``"session"``.
     DataReferenceError
@@ -510,8 +518,10 @@ def add_table(
         If a file in the project cannot be replaced because it is open in another program,
         including one that a change which did not finish left to be put back first. Also
         if the change cannot be put back in full once it failed, as when the manifest
-        cannot be written for lack of disk space: the message names the staging folder
-        that keeps its journal, which the next change finishes putting back.
+        cannot be written for lack of disk space, or if its journal, or that of a change
+        which did not finish, cannot be deleted once the change is settled: the message
+        names the staging folder that keeps the journal, which the next change finishes
+        putting back, or deletes.
 
     References
     ----------
@@ -649,8 +659,10 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
     ------
     ProjectFormatError
         If ``project`` is not a project, or the set's name or version breaks the name rule.
-        Also if another process commits a change to the project at the same time, since one
-        process writes to a project at a time.
+        Also if, as it commits, another change's journal waits in the project's ``.staging``
+        folder, or a change was committed or put back since this one read the project;
+        nothing of this change is written. One process writes to a project at a time, and M1
+        has no lock: two writers whose commits overlap in time are not always caught.
     DataReferenceError
         If the file does not exist.
     SettingsError
@@ -669,8 +681,10 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
         If a file in the project cannot be replaced because it is open in another program,
         including one that a change which did not finish left to be put back first. Also
         if the change cannot be put back in full once it failed, as when the manifest
-        cannot be written for lack of disk space: the message names the staging folder
-        that keeps its journal, which the next change finishes putting back.
+        cannot be written for lack of disk space, or if its journal, or that of a change
+        which did not finish, cannot be deleted once the change is settled: the message
+        names the staging folder that keeps the journal, which the next change finishes
+        putting back, or deletes.
 
     References
     ----------
@@ -709,8 +723,11 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
     ------
     ProjectFormatError
         If ``project`` is not a project, or the circumplex's name or version breaks the
-        name rule. Also if another process commits a change to the project at the same
-        time, since one process writes to a project at a time.
+        name rule. Also if, as it commits, another change's journal waits in the project's
+        ``.staging`` folder, or a change was committed or put back since this one read the
+        project; nothing of this change is written. One process writes to a project at a
+        time, and M1 has no lock: two writers whose commits overlap in time are not always
+        caught.
     DataReferenceError
         If the file does not exist.
     SettingsError
@@ -729,8 +746,10 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
         If a file in the project cannot be replaced because it is open in another program,
         including one that a change which did not finish left to be put back first. Also
         if the change cannot be put back in full once it failed, as when the manifest
-        cannot be written for lack of disk space: the message names the staging folder
-        that keeps its journal, which the next change finishes putting back.
+        cannot be written for lack of disk space, or if its journal, or that of a change
+        which did not finish, cannot be deleted once the change is settled: the message
+        names the staging folder that keeps the journal, which the next change finishes
+        putting back, or deletes.
 
     References
     ----------

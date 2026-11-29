@@ -132,9 +132,11 @@ def save_run(
     Raises
     ------
     ProjectFormatError
-        If ``project`` is not a project, or ``name`` breaks the name rule. Also if another
-        process commits a change to the project at the same time, since one process writes
-        to a project at a time.
+        If ``project`` is not a project, or ``name`` breaks the name rule. Also if, as it
+        commits, another change's journal waits in the project's ``.staging`` folder, or a
+        change was committed or put back since this one read the project; nothing of this
+        change is written. One process writes to a project at a time, and M1 has no lock:
+        two writers whose commits overlap in time are not always caught.
     RunExistsError
         If the project holds a run of that name and ``overwrite`` is false.
     TypeError
@@ -152,8 +154,10 @@ def save_run(
         program, as Excel holds a file on Windows; the old run is kept. Also if a change
         that did not finish cannot be put back first, for the same reason, or this change
         cannot be put back in full once it failed, as when the manifest cannot be written
-        for lack of disk space: the message names the staging folder that keeps the
-        change's journal and old copies, which the next change finishes putting back.
+        for lack of disk space, or if either change's journal cannot be deleted once that
+        change is settled: the message names the staging folder that keeps the change's
+        journal and any old copies, which the next change finishes putting back, or
+        deletes.
 
     References
     ----------
@@ -386,7 +390,10 @@ def run(
         If ``project`` is not a project, or the run's name breaks the name rule; with
         ``name`` unset, also if ``"<dataset>-<operation>"`` is longer than the rule's 64
         characters. Also if a registered angle set the projection uses is missing, and as
-        ``open_dataset`` and ``save_run`` raise it.
+        ``open_dataset`` and ``save_run`` raise it. The result is saved by ``save_run``,
+        which reads the project again: a change another process commits while the
+        operation runs is kept, and one committed or put back while the result is saved is
+        refused.
     RunExistsError
         If the project holds a run of that name and ``overwrite`` is false.
     TypeError

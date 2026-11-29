@@ -18,8 +18,11 @@ back in. A staging folder without a journal moved nothing, and is deleted. Putti
 back, after a failure or a kill, changes nothing the manifest lists: it puts the project
 back as its manifest lists it, then writes that manifest again one revision on, before the
 journal goes, so that a reader that met one of the change's files sees the project changed.
-A commit refuses to start while another staging folder holds a journal, since one process
-writes to a project at a time.
+A commit refuses to start while another staging folder holds a journal, or once the
+manifest is no longer at the revision of the one the change was built from, as when another
+change was committed or put back since this one read the project: one process writes to a
+project at a time. M1 has no lock, so two writers whose commits overlap in time are not
+always caught.
 
 Readers never settle, since a reader may run while another process commits. They trust
 only what the manifest lists, and check a file that records hashes of its own, such as a
@@ -128,11 +131,11 @@ def read_project_for_change(project: str | os.PathLike[str]) -> Manifest:
 
     Every workspace function that changes a project starts here, before it reads any other
     file of the project, so that it builds on the project as its manifest lists it. Each
-    staging folder holding a journal is settled: what its change moved is put back unless
-    its commit landed, and the manifest is then written again one revision on. Then every
-    staging folder is deleted, one without a journal having moved nothing. A change refused
-    after this has still settled the one that did not finish, which only puts the project
-    back as its manifest lists it.
+    staging folder holding a journal is settled: unless its commit landed, what its change
+    moved is put back and the manifest is written again one revision on; a landed commit's
+    journal is only deleted. Then every staging folder is deleted, one without a journal
+    having moved nothing. A change refused after this has still settled the one that did not
+    finish, which only puts the project back as its manifest lists it.
 
     Parameters
     ----------
@@ -142,7 +145,8 @@ def read_project_for_change(project: str | os.PathLike[str]) -> Manifest:
     Returns
     -------
     Manifest
-        The manifest, the list of everything the project holds, as it is once settled.
+        The manifest, the list of everything the project holds, as it is once settled: the
+        one the change builds on, whose revision ``Transaction.commit`` checks.
 
     Raises
     ------
@@ -151,8 +155,9 @@ def read_project_for_change(project: str | os.PathLike[str]) -> Manifest:
     OutputFileLockedError
         If a change that did not finish cannot be put back in full, because a file it moved
         is open in another program, a folder is not writable or the manifest cannot be
-        written again: the message names the staging folder that keeps its journal and old
-        copies, and the next change tries again.
+        written again, or if its journal cannot be deleted once it is settled: the message
+        names the staging folder that keeps its journal and any old copies, and the next
+        change tries again.
     """
     root = Path(project)
     manifest = read_project(root)
@@ -575,36 +580,43 @@ class Transaction:
         It first refuses if another staging folder holds a journal: that change did not
         finish, or another process is committing it, and one process writes to a project
         at a time. ``read_project_for_change`` settles such a change before a change reads
-        the project. A journal of the moves to come is then written into this change's
-        staging folder. Each file or folder being replaced or removed is moved into the
-        staging folder; then each staged one is moved to its place; then ``manifest.json``
-        is replaced by ``manifest``, its revision one more than the replaced manifest's:
-        the commit. If any step fails, every step already done is undone, so the project's
-        files are as they were, and the manifest, listing what it listed, is written again
-        one revision on, so that a reader that met a file this change moved sees that the
-        project changed; then the error is raised.
+        the project. It also refuses if the project's manifest is no longer at the revision
+        of ``manifest``: another change was committed or put back since this one read the
+        project, so ``manifest`` would drop what that change listed, or this change may have
+        read that change's files. M1 has no lock, so two writers whose commits overlap in
+        time are not always caught. A journal of the moves to come is then written into
+        this change's staging folder. Each file or folder being replaced or removed is moved
+        into the staging folder; then each staged one is moved to its place; then
+        ``manifest.json`` is replaced by ``manifest`` one revision on: the commit. If any
+        step fails, every step already done is undone, so the project's files are as they
+        were, and the manifest, listing what it listed, is written again one revision on,
+        so that a reader that met a file this change moved sees that the project changed;
+        then the error is raised.
 
         Parameters
         ----------
         manifest : Manifest
-            The manifest listing the project as it is after this change. Its ``revision``
-            is not used: the commit numbers the manifest it writes.
+            The manifest listing the project as it is after this change, built from the one
+            ``read_project_for_change`` returned and at its revision.
 
         Raises
         ------
         ProjectFormatError
-            If another staging folder holds a journal; the message names it, and nothing of
+            If another staging folder holds a journal; the message names it. Also if the
+            project's manifest is not at ``manifest``'s revision; the message gives both
+            revisions, and the hint says to make the change again. Either way nothing of
             this change has moved. Also if ``manifest.json`` is missing or not a manifest.
         OutputFileLockedError
             If a file or folder cannot be moved because of its permissions, as when a file
             in it is open in Excel on Windows; the message names the path in the project.
             Nothing the manifest lists has changed. Also if a step fails and putting
             everything back fails too, as when the manifest can be neither replaced nor
-            written again: the message names the staging folder that keeps the journal and
-            any old copies, which the next change finishes putting back, and the error is
-            chained to the one that stopped the commit. When what stopped the commit is not
-            an ``Exception``, such as ``KeyboardInterrupt``, that is raised instead, with the
-            failure to put things back added to it as a note.
+            written again, or the journal cannot be deleted once everything is back: the
+            message names the staging folder that keeps the journal and any old copies,
+            which the next change finishes putting back, and the error is chained to the one
+            that stopped the commit. When what stopped the commit is not an ``Exception``,
+            such as ``KeyboardInterrupt``, that is raised instead, with the failure to put
+            things back added to it as a note.
         """
         root = self._root
         other = _interrupted_change(root)
@@ -616,6 +628,15 @@ class Transaction:
             hint = "if no other program is changing the project, make the change again: it "
             hint += "first puts back the one that did not finish"
             raise ProjectFormatError(msg, hint=hint)
+        # The manifest this commit replaces: it must be at the revision the change was built
+        # from, and the journal records the hash of its bytes.
+        current, replaced_bytes = _read_manifest(root)
+        if current.revision != manifest.revision:
+            msg = f"cannot commit a change to {os.fspath(root)!r}: the project changed since "
+            msg += "this change read it, as another process committed a change to it or put "
+            msg += f"one back; its manifest is at revision {current.revision}, and the change "
+            msg += f"was built on revision {manifest.revision}"
+            raise ProjectFormatError(msg, hint="make the change again")
         replaced = dict.fromkeys((*self._staged, *self._removed))
         moved_aside = [relpath for relpath in replaced if (root / relpath).exists()]
         created = dict.fromkeys(
@@ -623,9 +644,7 @@ class Transaction:
         )
         # One revision on, so the manifest this commit writes differs from the one it
         # replaces even when both list the same files: that is how settling tells it landed.
-        # The journal records the hash of the bytes the revision was read from.
-        current, replaced_bytes = _read_manifest(root)
-        numbered = _numbered(manifest, after=current)
+        numbered = _one_revision_on(manifest)
         journal = {
             "manifest_hash": hash_bytes(replaced_bytes),
             "moved_in": [str(relpath) for relpath in self._staged],
@@ -665,8 +684,9 @@ def transaction(root: Path) -> Generator[Transaction, None, None]:
     Opening it only makes a fresh staging folder; it settles nothing, so a block that
     raises before committing leaves a staging folder an interrupted change left as it is.
     Read the project with ``read_project_for_change`` first, which settles such a folder,
-    then stage the change in the block and call ``Transaction.commit``, which refuses while
-    another staging folder holds a journal.
+    then stage the change in the block and call ``Transaction.commit`` with a manifest built
+    from the one it returned; the commit refuses while another staging folder holds a
+    journal, or once the project's manifest is at another revision.
 
     Parameters
     ----------
@@ -705,16 +725,18 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
         If a step fails, or the manifest cannot be written again. The journal stays, so the
         next change tries again; the message names ``folder``, which keeps the journal and
         any old copies not yet back, and the error is chained to ``cause``, or else to the
-        first failure.
+        first failure. Also if the journal cannot be deleted once the change is settled:
+        the message names ``folder``, which keeps it for the next change to delete, and the
+        error is chained to ``cause``, or else to the failure to delete it.
     """
     journal_path = folder / _JOURNAL
     journal = json.loads(journal_path.read_text(encoding="utf-8"))
-    if hash_file(root / MANIFEST_FILE) == journal["manifest_hash"]:
+    landed = hash_file(root / MANIFEST_FILE) != journal["manifest_hash"]
+    if not landed:
         failures = _put_back(root, folder, journal)
         if not failures:
             try:
-                current = _manifest(root)
-                write_manifest(root, _numbered(current, after=current))
+                write_manifest(root, _one_revision_on(_manifest(root)))
             except OSError as err:  # disk full, or the manifest open in another program
                 failures.append(err)
         if failures:
@@ -727,7 +749,18 @@ def _settle(root: Path, folder: Path, *, cause: BaseException | None = None) -> 
             hint += "putting it back"
             first = failures[0] if cause is None else cause
             raise OutputFileLockedError(msg, hint=hint) from first
-    journal_path.unlink()
+    try:
+        journal_path.unlink()
+    except OSError as err:  # open in another program, or the folder not writable
+        # The project is as its manifest lists it, and that manifest no longer has the hash
+        # the journal recorded, so the next change settles the journal as landed.
+        settled = "its commit landed" if landed else "it was put back"
+        msg = f"a change to {os.fspath(root)!r} is settled ({settled}), but its journal "
+        msg += f"could not be deleted: {err}; its staging folder {os.fspath(folder)!r} "
+        msg += "keeps it"
+        hint = "close the journal if another program holds it open, such as a backup or sync "
+        hint += "program, or make the staging folder writable; the next change deletes it"
+        raise OutputFileLockedError(msg, hint=hint) from (err if cause is None else cause)
 
 
 def _put_back(root: Path, folder: Path, journal: dict[str, Any]) -> list[OSError]:
@@ -762,9 +795,9 @@ def _put_back(root: Path, folder: Path, journal: dict[str, Any]) -> list[OSError
     return failures
 
 
-def _numbered(manifest: Manifest, *, after: Manifest) -> Manifest:
-    """Return ``manifest`` numbered one revision on from ``after``, the manifest it replaces."""
-    return manifest.model_copy(update={"revision": after.revision + 1})
+def _one_revision_on(manifest: Manifest) -> Manifest:
+    """Return ``manifest`` numbered one revision on, to replace the manifest at its revision."""
+    return manifest.model_copy(update={"revision": manifest.revision + 1})
 
 
 def _missing_folders(root: Path, relpath: PurePosixPath) -> list[PurePosixPath]:
