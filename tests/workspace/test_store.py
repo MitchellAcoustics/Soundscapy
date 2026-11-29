@@ -6,6 +6,7 @@ the project, and readers report it until then.
 
 from __future__ import annotations
 
+import dataclasses
 import errno
 import os
 import re
@@ -27,6 +28,8 @@ from soundscapy.provenance import hash_bytes, hash_file
 from soundscapy.survey.context import join_context
 from soundscapy.survey.mapping import SurveyMapping
 from soundscapy.workspace import (
+    _project,
+    _runs,
     add_dataset,
     add_table,
     context_table,
@@ -49,6 +52,7 @@ from tests._helpers import COMPLETE, COMPLETE_B, LABELS, raw_mapping, write_csv
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from types import ModuleType
 
 _OLD_HASH = "h1-sha256:" + "a" * 64
 _NEW_HASH = "h1-sha256:" + "b" * 64
@@ -224,22 +228,35 @@ class _Killed(BaseException):
     """The process dying: no handler can stop it, and it moves nothing more."""
 
 
-def _dying_at(path: Path) -> Callable[[object, object], None]:
+def _dying_at(path: Path, *, moving_out: bool = False) -> Callable[[object, object], None]:
     """``os.replace`` as it runs in a process killed as it moves something onto ``path``.
 
-    A dead process moves nothing more, so every later move fails too, putting anything back
+    With ``moving_out``, the process is killed as it moves ``path`` itself away instead. A
+    dead process moves nothing more, so every later move fails too, putting anything back
     included: the change's staging folder keeps its journal, as a real kill leaves it.
     """
     replace = os.replace
     killed: list[object] = []
 
     def dying(source, destination):
-        if killed or os.fspath(destination) == os.fspath(path):
-            killed.append(destination)
+        moved = source if moving_out else destination
+        if killed or os.fspath(moved) == os.fspath(path):
+            killed.append(moved)
             raise _Killed
         replace(source, destination)
 
     return dying
+
+
+def _journal_locked(unlink: Callable[..., None]) -> Callable[..., None]:
+    """``Path.unlink`` as it runs when a staging folder's journal cannot be deleted."""
+
+    def locked(self, *, missing_ok=False):
+        if self.name == "journal.json":
+            raise PermissionError(errno.EACCES, "Permission denied", os.fspath(self))
+        unlink(self, missing_ok=missing_ok)
+
+    return locked
 
 
 def test_a_commit_killed_part_way_is_put_back_by_the_next_change(project, monkeypatch):
@@ -342,15 +359,8 @@ def test_a_landed_commit_whose_journal_cannot_be_deleted_returns_keeping_the_cha
     project, monkeypatch
 ):
     manifest = _manifest(project)
-    unlink = Path.unlink
-
-    def journal_locked(self, *, missing_ok=False):
-        if self.name == "journal.json":
-            raise PermissionError(errno.EACCES, "Permission denied", os.fspath(self))
-        unlink(self, missing_ok=missing_ok)
-
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", journal_locked)
+        patch.setattr(Path, "unlink", _journal_locked(Path.unlink))
         _commit_changes(project)
     assert _manifest(project) == _next(manifest)  # the commit landed
     [leftover] = (project / ".staging").iterdir()
@@ -359,6 +369,29 @@ def test_a_landed_commit_whose_journal_cannot_be_deleted_returns_keeping_the_cha
     # change and deletes the folder with the old copies.
     read_project_for_change(project)
     _assert_changes_committed(project, manifest)
+
+
+def test_a_change_that_leaves_the_manifest_as_it_was_is_put_back_if_killed_part_way(
+    project, monkeypatch
+):
+    before = _snapshot(project)
+
+    def remove_both() -> None:
+        # Nothing is staged, and the manifest it writes is the one it replaces.
+        with transaction(project) as txn:
+            txn.remove(_DATASET_FILE)
+            txn.remove(_OLD_CONTEXT)
+            txn.commit(_manifest(project))
+
+    with monkeypatch.context() as patch:
+        # Killed as it moves the second file aside, the first one already moved.
+        patch.setattr(os, "replace", _dying_at(project / _OLD_CONTEXT, moving_out=True))
+        with pytest.raises(_Killed):
+            remove_both()
+    assert not (project / _DATASET_FILE).exists()
+    read_project_for_change(project)
+    assert _snapshot(project) == before
+    assert not (project / ".staging").exists()
 
 
 def test_a_change_puts_back_an_interrupted_one_before_it_reads_even_when_refused(
@@ -487,14 +520,17 @@ def _table(tmp_path: Path, name: str, text: str) -> Path:
     return path
 
 
-def _interrupted(root: Path, change: Callable[[], object], *, at: str = "manifest.json") -> Path:
+def _interrupted(
+    root: Path, change: Callable[[], object], *, at: str = "manifest.json", moving_out: bool = False
+) -> Path:
     """Make ``change`` in a process killed as it moves a file onto ``at``; return its staging.
 
+    With ``moving_out``, the process is killed as it moves ``at`` itself aside instead.
     Killed at the manifest, everything the change moves is in place by then; nothing of it
     is put back.
     """
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(os, "replace", _dying_at(root / at))
+        patch.setattr(os, "replace", _dying_at(root / at, moving_out=moving_out))
         with pytest.raises(_Killed):
             change()
     [folder] = (root / ".staging").iterdir()
@@ -506,48 +542,190 @@ def _cities(root: Path) -> list[str]:
     return join_context(open_dataset(root, "small"), table, "location").frame["city"].tolist()
 
 
+def _assert_unfinished(read: Callable[[], object], leftover: Path) -> None:
+    """``read`` reports the change whose staging folder is ``leftover`` as one not finished."""
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(leftover)))) as err:
+        read()
+    assert "did not finish" in str(err.value)
+    assert "add_table" in err.value.hint
+
+
 @pytest.mark.parametrize(
-    "at",
+    ("at", "moving_out", "opens"),
     [
         # The new table and record are in place, but the manifest lists the old table.
-        pytest.param("manifest.json", id="killed-at-the-manifest"),
+        pytest.param("manifest.json", False, False, id="killed-at-the-manifest"),
         # The old record was moved aside and the new one never came in.
-        pytest.param("datasets/small/dataset.toml", id="killed-at-the-record"),
+        pytest.param("datasets/small/dataset.toml", False, False, id="killed-at-the-record"),
+        # The old table was moved aside, and the old record, which the manifest agrees
+        # with, is still in place: only the listed table is missing, so the dataset opens.
+        pytest.param(
+            "datasets/small/dataset.toml", True, True, id="killed-moving-the-old-record-aside"
+        ),
     ],
 )
-def test_readers_report_a_table_overwrite_that_did_not_finish(study, tmp_path, at):
+def test_readers_report_a_table_overwrite_that_did_not_finish(
+    study, tmp_path, at, moving_out, opens
+):
     venice = _table(tmp_path, "venice.csv", _VENICE)
     add_table(study, "small", "location", venice)
     paris = _table(tmp_path, "paris.csv", _PARIS)
     leftover = _interrupted(
-        study, lambda: add_table(study, "small", "location", paris, overwrite=True), at=at
+        study,
+        lambda: add_table(study, "small", "location", paris, overwrite=True),
+        at=at,
+        moving_out=moving_out,
     )
-    readers = (
-        lambda: context_table(study, "small", "location"),
-        lambda: open_dataset(study, "small"),
-    )
-    for read in readers:
-        with pytest.raises(ProjectFormatError, match=re.escape(repr(str(leftover)))) as err:
-            read()
-        assert "did not finish" in str(err.value)
-        assert "add_table" in err.value.hint
+    _assert_unfinished(lambda: context_table(study, "small", "location"), leftover)
+    if opens:
+        assert open_dataset(study, "small").n() == 2
+    else:
+        _assert_unfinished(lambda: open_dataset(study, "small"), leftover)
     # Any change puts the old table back first; it is then the one listed and served.
     save_run(study, "again", read_run(study, "small-status"))
     assert read_project(study).datasets["small"].context == {"location": hash_file(venice)}
     assert _cities(study) == ["Venice", "London"]
 
 
-def test_read_run_reports_a_run_overwrite_that_did_not_finish(study):
+@pytest.mark.parametrize(
+    "at",
+    [
+        # The new run is in place, but the manifest lists the old run's table.
+        pytest.param("manifest.json", id="killed-at-the-manifest"),
+        # The old run was moved aside and the new one never came in.
+        pytest.param("runs/kept", id="killed-moving-the-new-run-in"),
+    ],
+)
+def test_read_run_reports_a_run_overwrite_that_did_not_finish(study, at):
     survey = open_dataset(study, "small")
     save_run(study, "kept", survey)
     first = survey.select([True, False])
-    leftover = _interrupted(study, lambda: save_run(study, "kept", first, overwrite=True))
+    leftover = _interrupted(study, lambda: save_run(study, "kept", first, overwrite=True), at=at)
     with pytest.raises(ProjectFormatError, match=re.escape(repr(str(leftover)))) as err:
         read_run(study, "kept")
     assert "did not finish" in str(err.value)
+    assert "save_run" in err.value.hint
     # Any change puts the old run back first.
     save_run(study, "other", first)
     assert read_run(study, "kept").frame["ssp_response_id"].tolist() == ["r1", "r2"]
+
+
+def _commit_while_reading(
+    monkeypatch, module: ModuleType, step: str, change: Callable[[], object]
+) -> None:
+    """Have ``change`` committed in full, as by another process, during the next read in
+    ``module``: once the reader's ``step`` (the function ``module`` calls) has returned, and
+    before it reads anything else."""
+    real = getattr(module, step)
+
+    def then_committed(*args):
+        read = real(*args)
+        monkeypatch.setattr(module, step, real)  # one change, during one read
+        change()
+        return read
+
+    monkeypatch.setattr(module, step, then_committed)
+
+
+@pytest.mark.parametrize(
+    ("reader", "step"),
+    [
+        # The record it reads is the new one, the manifest it read the old one.
+        ("context_table", "read_project"),
+        ("open_dataset", "read_project"),
+        # The record agrees with the manifest it read, the table it reads is the new one.
+        ("context_table", "_listed_record"),
+    ],
+)
+def test_a_reader_that_meets_a_table_committed_while_it_reads_says_so(
+    study, tmp_path, monkeypatch, reader, step
+):
+    venice = _table(tmp_path, "venice.csv", _VENICE)
+    add_table(study, "small", "location", venice)
+    paris = _table(tmp_path, "paris.csv", _PARIS)
+    read = {
+        "context_table": lambda: context_table(study, "small", "location"),
+        "open_dataset": lambda: open_dataset(study, "small"),
+    }[reader]
+    overwrite = lambda: add_table(study, "small", "location", paris, overwrite=True)  # noqa: E731
+    _commit_while_reading(monkeypatch, _project, step, overwrite)
+    # What it read last is the new change's, so the project is not edited, only changed.
+    with pytest.raises(ProjectFormatError, match="changed while it was being read") as err:
+        read()
+    assert repr(str(study)) in str(err.value)
+    assert "read it again" in err.value.hint
+    assert not (study / ".staging").exists()  # the change finished
+    assert _cities(study) == ["Paris", "Rome"]
+
+
+def test_read_run_that_meets_a_run_committed_while_it_reads_says_so(study, monkeypatch):
+    survey = open_dataset(study, "small")
+    save_run(study, "kept", survey)
+    first = survey.select([True, False])
+    overwrite = lambda: save_run(study, "kept", first, overwrite=True)  # noqa: E731
+    _commit_while_reading(monkeypatch, _runs, "read_project", overwrite)
+    # The run it reads is the new one, the manifest it read lists the old one's table.
+    with pytest.raises(ProjectFormatError, match="changed while it was being read") as err:
+        read_run(study, "kept")
+    assert repr(str(study)) in str(err.value)
+    assert "read it again" in err.value.hint
+    assert read_run(study, "kept").frame["ssp_response_id"].tolist() == ["r1"]
+
+
+def test_a_landed_overwrite_that_leaves_the_manifest_as_it_was_is_kept_by_the_next_change(
+    study, monkeypatch
+):
+    status = read_run(study, "small-status")
+    save_run(study, "kept", status)
+    manifest = read_project(study)
+    # The same table under other notes: the manifest, which lists the table's hash, is
+    # the same before and after.
+    renoted = dataclasses.replace(status, notes=("saved again",))
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", _journal_locked(Path.unlink))
+        save_run(study, "kept", renoted, overwrite=True)
+    assert read_project(study) == manifest
+    [leftover] = (study / ".staging").iterdir()
+    assert (leftover / "journal.json").is_file()
+    assert read_run(study, "kept").notes == ("saved again",)
+    # The commit landed, though the manifest cannot show it: the next change keeps it.
+    save_run(study, "other", status)
+    assert read_run(study, "kept").notes == ("saved again",)
+    assert not (study / ".staging").exists()
+
+
+def test_an_overwrite_that_leaves_the_manifest_as_it_was_does_not_write_it(study, monkeypatch):
+    status = read_run(study, "small-status")
+    save_run(study, "kept", status)
+    listed = (study / "manifest.json").read_bytes()
+    renoted = dataclasses.replace(status, notes=("saved again",))
+    replace = os.replace
+    manifest_path = os.fspath(study / "manifest.json")
+
+    def disk_full_at_the_manifest(source, destination):
+        if os.fspath(destination) == manifest_path:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", disk_full_at_the_manifest)
+        # Its last move is its commit: the manifest, which it would write unchanged, is
+        # left alone, so a failure to write it cannot stop the change.
+        save_run(study, "kept", renoted, overwrite=True)
+    assert (study / "manifest.json").read_bytes() == listed
+    assert read_run(study, "kept").notes == ("saved again",)
+    assert not (study / ".staging").exists()
+
+
+def test_an_overwrite_that_leaves_the_manifest_as_it_was_is_put_back_if_killed_part_way(study):
+    status = read_run(study, "small-status")
+    save_run(study, "kept", status)
+    renoted = dataclasses.replace(status, notes=("saved again",))
+    # The old run was moved aside and the new one never came in.
+    _interrupted(study, lambda: save_run(study, "kept", renoted, overwrite=True), at="runs/kept")
+    save_run(study, "other", status)
+    assert read_run(study, "kept").notes == status.notes
+    assert not (study / ".staging").exists()
 
 
 def test_a_table_interrupted_for_one_level_is_put_back_before_another_level_is_added(

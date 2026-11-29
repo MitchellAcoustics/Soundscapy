@@ -19,7 +19,12 @@ from typing import TYPE_CHECKING, Any, Final, get_args
 from soundscapy._frames import columns_float, frame_hash, numpy_column, read_parquet
 from soundscapy._model import _UNSET, FrozenModel, _Unset, validate
 from soundscapy.distribution.coordinates import Coordinates
-from soundscapy.errors import DataReferenceError, ProjectFormatError, RunExistsError
+from soundscapy.errors import (
+    DataIntegrityError,
+    DataReferenceError,
+    ProjectFormatError,
+    RunExistsError,
+)
 from soundscapy.projection.project import ProjectionSettings, _project
 from soundscapy.provenance import check_digest
 from soundscapy.tables import Table
@@ -37,7 +42,7 @@ from soundscapy.workspace._project import _dataset, open_dataset
 from soundscapy.workspace._records import ResultKind, RunSidecar
 from soundscapy.workspace._saving import prepare_run, settings_model, stage_run
 from soundscapy.workspace._store import (
-    check_finished,
+    check_not_changing,
     read_json,
     read_project,
     read_project_for_change,
@@ -207,15 +212,17 @@ def read_run(project: str | os.PathLike[str], name: str) -> Table:
         If ``project`` is not a project; if the run's folder does not hold exactly one
         sidecar, or its parquet file is missing (the message names it); if the sidecar is
         not UTF-8 JSON describing the table, or its settings do not validate; or if the
-        table's hash is not the manifest's while a change to the project has not finished
+        run's files are missing, or its table's hash is not the one its sidecar and the
+        manifest record, because of a change to the project: one that has not finished
         (the message names the staging folder holding its journal, and the hint says the
-        project's next change puts the project back as its manifest lists it).
+        project's next change puts the project back as its manifest lists it), or one
+        another process committed while the run was read (the hint says to read it again).
     DataReferenceError
         If the manifest lists no run of that name (the message lists the runs), or the
         sidecar names an operation with no settings model.
     DataIntegrityError
-        If the table's hash is not the one its sidecar and the manifest record; the
-        message names the file and both hashes.
+        Otherwise, if the table's hash is not the one its sidecar and the manifest record;
+        the message names the file and both hashes.
     FileFormatError
         If the parquet file was changed or damaged so that it is no parquet file pyarrow
         can read, or its columns are not those its sidecar lists; the message names it.
@@ -453,6 +460,19 @@ def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
     """Return a listed run's stored name, sidecar and table, once the table's hash checks."""
     manifest = read_project(root)
     run = listed_name(root, name, manifest.runs, what="run")
+    try:
+        sidecar, frame = _saved(root, run, manifest.runs[run].frame_hash)
+    except (ProjectFormatError, DataIntegrityError) as err:
+        # A change moves a run's folder whole: one that did not finish can leave it aside,
+        # or the new one in while the manifest lists the old one's table, and one committed
+        # after the manifest was read can replace it.
+        check_not_changing(root, manifest, found=str(err))
+        raise
+    return run, sidecar, frame
+
+
+def _saved(root: Path, run: str, listed: str) -> tuple[RunSidecar, pd.DataFrame]:
+    """Return a run's sidecar and table, once the table's hash is its sidecar's and ``listed``."""
     kinds = [kind for kind in _KINDS if (root / run_file(run, kind, ".json")).is_file()]
     if len(kinds) != 1:
         folder = root / run_dir(run)
@@ -470,12 +490,8 @@ def _read_saved(root: Path, name: str) -> tuple[str, RunSidecar, pd.DataFrame]:
     actual = frame_hash(frame)
     what = f"table {os.fspath(table_path)!r} of run {run!r}"
     check_digest(actual, sidecar.frame_hash, what=what, source="its sidecar", hint=_CHANGED_HINT)
-    listed = manifest.runs[run].frame_hash
-    if actual != listed:
-        # A run whose new files are in place while the manifest still lists the old ones.
-        check_finished(root, what=what)
     check_digest(actual, listed, what=what, source="the manifest", hint=_CHANGED_HINT)
-    return run, sidecar, frame
+    return sidecar, frame
 
 
 def _settings(run: str, sidecar: RunSidecar, model: type[FrozenModel]) -> FrozenModel:

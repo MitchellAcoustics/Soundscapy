@@ -77,7 +77,7 @@ from soundscapy.workspace._records import (
 from soundscapy.workspace._saving import prepare_run, stage_run
 from soundscapy.workspace._settings import save_settings
 from soundscapy.workspace._store import (
-    check_finished,
+    check_not_changing,
     read_checked,
     read_project,
     read_project_for_change,
@@ -393,9 +393,11 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
     ProjectFormatError
         If ``project`` is not a project; if the dataset's ``dataset.toml`` or raw file is
         missing, or ``dataset.toml`` is not a valid record (the message names the file); or
-        if ``dataset.toml`` does not match the manifest while a change to the project has
-        not finished (the message names the staging folder holding its journal, and the
-        hint says the project's next change puts the project back as its manifest lists it).
+        if ``dataset.toml`` is missing or does not match the manifest because of a change to
+        the project: one that has not finished (the message names the staging folder
+        holding its journal, and the hint says the project's next change puts the project
+        back as its manifest lists it), or one another process committed while the dataset
+        was read (the hint says to read it again).
     DataReferenceError
         If the project holds no dataset of that name; the message lists the datasets.
     DataIntegrityError
@@ -575,16 +577,18 @@ def context_table(
     ProjectFormatError
         If ``project`` is not a project; if the dataset's ``dataset.toml`` or the stored
         table is missing, or ``dataset.toml`` is not a valid record (the message names the
-        file); or if ``dataset.toml`` does not match the manifest while a change to the
-        project has not finished (the message names the staging folder holding its journal,
-        and the hint says the project's next change puts the project back as its manifest
-        lists it).
+        file); or if ``dataset.toml`` or the stored table is missing, or does not match the
+        manifest, because of a change to the project: one that has not finished (the
+        message names the staging folder holding its journal, and the hint says the
+        project's next change puts the project back as its manifest lists it), or one
+        another process committed while the table was read (the hint says to read it
+        again).
     DataReferenceError
         If the project holds no dataset of that name, or the dataset no table for
         ``level``; the message lists the datasets, or the dataset's tables.
     DataIntegrityError
-        If the file's bytes changed since it was added, or ``dataset.toml`` records a hash
-        the manifest does not; the message names the file and both hashes.
+        Otherwise, if the file's bytes changed since it was added, or ``dataset.toml``
+        records a hash the manifest does not; the message names the file and both hashes.
 
     References
     ----------
@@ -600,7 +604,13 @@ def context_table(
         msg += f"{sorted(record.context)}"
         raise DataReferenceError(msg, hint="add one with add_table")
     path = root / context_file(stored, level, table.suffix)
-    read_checked(path, table.hash, what=f"{level} table")
+    try:
+        read_checked(path, table.hash, what=f"{level} table")
+    except (ProjectFormatError, DataIntegrityError) as err:
+        # A change moves a table before its record: one that did not finish can leave the
+        # table aside, and one committed after the record was read can replace it.
+        check_not_changing(root, manifest, found=str(err))
+        raise
     return path
 
 
@@ -986,15 +996,15 @@ def _listed_record(root: Path, manifest: Manifest, dataset: str) -> DatasetRecor
 
     The record must give the raw file the hash the manifest lists, and hold the context
     tables the manifest lists, each with its listed hash: a reader trusts only the manifest.
-    A record that disagrees while a staging folder holds a journal is a change that did not
-    finish (``ProjectFormatError``); otherwise it was edited (``DataIntegrityError``, naming
-    the record and both hashes).
+    A record that is missing or disagrees because of a change, one that did not finish or
+    one committed while it was read, raises ``ProjectFormatError`` (``check_not_changing``);
+    otherwise the record was edited (``DataIntegrityError``, naming it and both hashes).
     """
     path = root / dataset_file(dataset)
     what = f"dataset record {os.fspath(path)!r}"
     if not path.is_file():
-        check_finished(root, what=what)
         msg = f"{what} is missing: the project lacks a file its manifest lists"
+        check_not_changing(root, manifest, found=msg)
         raise ProjectFormatError(msg, hint="restore the file from a copy of the project")
     record = read_toml(path, DatasetRecord, what=what)
     entry = manifest.datasets[dataset]
@@ -1008,9 +1018,9 @@ def _listed_record(root: Path, manifest: Manifest, dataset: str) -> DatasetRecor
     ]
     for named, recorded, listed in compared:
         if recorded != listed:
-            check_finished(root, what=what)
             msg = f"{what} records {_hash_or_none(recorded)} for {named}, but the manifest "
             msg += f"records {_hash_or_none(listed)}"
+            check_not_changing(root, manifest, found=msg)
             hint = "soundscapy alone writes dataset.toml; restore the dataset's files as they "
             hint += "were added, or add the dataset again under another name"
             raise DataIntegrityError(msg, hint=hint)

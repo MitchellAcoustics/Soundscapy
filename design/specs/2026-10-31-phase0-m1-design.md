@@ -1204,7 +1204,7 @@ which is why the integrity error is `DataIntegrityError` (not `IntegrityError`, 
 | `DataIntegrityError` | ValueError | a hash does not match (names both hashes) |
 | `HashSchemeError` | ValueError | unknown hash prefix |
 | `DownloadError` | OSError | HTTP or connection failure |
-| `ProjectFormatError` | ValueError | project files missing, malformed or of an unknown format version. Amended at S4 code review (applied 2026-11-29): also a change to the project that did not finish, met by a reader whose file disagrees with the manifest or by another change's commit (§6.18) |
+| `ProjectFormatError` | ValueError | project files missing, malformed or of an unknown format version. Amended at S4 code review (applied 2026-11-29): also a change to the project that did not finish, met by a reader whose file disagrees with the manifest or is missing, or by another change's commit; and a change another process committed while a reader read the project (§6.18) |
 | `RunExistsError` | FileExistsError | `save_run` without `overwrite=True` |
 | `ProjectEntryExistsError` | FileExistsError | the project already holds the entry being added: a dataset name, a context table's level (`add_table` without `overwrite=True`) or a registered angle set or circumplex label with other bytes; also a registered name that soundscapy ships, or one equal to a registered name after case-folding but spelled otherwise, and, at lookup, a registered label that the installed soundscapy also ships (§6.18). Amended at S4 plan review (applied 2026-11-28) |
 | `OutputFileExistsError` | FileExistsError | `export` or `export_run` without `overwrite=True` onto an existing file, or onto a parquet target whose `<stem>.json` exists (§6.16). Amended at S4 plan review (applied 2026-11-28) |
@@ -2415,29 +2415,39 @@ differs, this wins.
 
 **Staged changes.** Every change to a project is validated in memory, then written into a
 staging folder `.staging/<random>/`. Committing writes a journal there (what it moves in, what
-it moves aside, the folders it creates and the hash of the manifest it replaces), moves aside
-whatever it replaces or removes, moves the staged files and folders into place, and replaces
-`manifest.json` last, through a temporary file and `os.replace`. That replacement is the
-commit point: a failure before it moves everything back, so a failed or interrupted call leaves
-the project as it was. A change interrupted mid-commit (the process killed) is settled from its
-journal by the next change (`add_dataset`, `add_table`, `register_angle_set`,
-`register_circumplex`, `save_run` or `run`) before that change reads anything else of the
-project, even when it is then refused: if the manifest still has the recorded hash, what was
-moved in goes back out and the old copies go back in; otherwise the old copies are deleted. A
-staging folder without a journal moved nothing, and is deleted. Settling never changes the
-manifest; it puts the project back as its manifest lists it. A commit refuses with
-`ProjectFormatError`, before it moves anything, while another staging folder holds a journal.
-Readers never settle, since a reader may run while another process commits. They trust only
-what the manifest lists, and check what records hashes of its own against it: `dataset.toml`
-must give the raw file the manifest's hash and hold the manifest's context tables with their
-hashes, and a run's table must have the manifest's frame hash. A disagreement while a staging
-folder holds a journal is a change that did not finish: `ProjectFormatError` naming that
-folder, whose hint says the project's next change puts the project back as its manifest lists
-it. Otherwise it is an edit: `DataIntegrityError` naming the file and both hashes. A file or
-folder the manifest does not list is ignored, and replaced by the next write of that name. One
-process writes to a project at a time; M1 has no lock. Amended at S4 code review (applied
+it moves aside, the folders it creates, the hash of the manifest it replaces and the hash of
+the one it writes), moves aside whatever it replaces or removes, moves the staged files and
+folders into place, and replaces `manifest.json` last, through a temporary file and
+`os.replace`. That replacement is the commit point: a failure before it moves everything back,
+so a failed or interrupted call leaves the project as it was. A change whose manifest is the
+one it replaces, byte for byte (a run saved again with the same table and other settings or
+notes), leaves `manifest.json` alone, and its last move is its commit point. A change
+interrupted mid-commit (the process killed) is settled from its journal by the next change
+(`add_dataset`, `add_table`, `register_angle_set`, `register_circumplex`, `save_run` or `run`)
+before that change reads anything else of the project, even when it is then refused. The
+commit landed if the manifest no longer has the recorded hash, or, for a change that leaves
+the manifest as it was, once every staged file and folder is in its place and every replaced
+one aside; then the old copies are deleted. Otherwise what was moved in goes back out and the
+old copies go back in. A staging folder without a journal moved nothing, and is deleted.
+Settling never changes the manifest; it puts the project back as its manifest lists it. A
+commit refuses with `ProjectFormatError`, before it moves anything, while another staging
+folder holds a journal. Readers never settle, since a reader may run while another process
+commits. They trust only what the manifest lists, and check what records hashes of its own
+against it: `dataset.toml` must give the raw file the manifest's hash and hold the manifest's
+context tables with their hashes, and a run's table must have the manifest's frame hash. A
+disagreement, or a listed file or run folder that is missing, comes from a change when a
+staging folder holds a journal: `ProjectFormatError` naming that folder, whose hint says the
+project's next change puts the project back as its manifest lists it. It also comes from a
+change when the manifest is no longer the one the reader read, as when another process
+committed while the reader read: `ProjectFormatError` saying the project changed while it was
+being read, whose hint says to read it again. Otherwise it is an edit: `DataIntegrityError`
+naming the file and both hashes, or for a missing file `ProjectFormatError` naming it. A file
+or folder the manifest does not list is ignored, and replaced by the next write of that name.
+One process writes to a project at a time; M1 has no lock. Amended at S4 code review (applied
 2026-11-29): the next change settles an interrupted one before it reads the project, not as it
-commits, and readers check `dataset.toml` against the manifest.
+commits, and readers check `dataset.toml` against the manifest; a change that leaves the
+manifest as it was commits with its last move, and readers report a missing listed file, or a
+change committed while they read, as a change.
 
 **Frozen and editable files.** Frozen, and hash-checked whenever they are used, with
 `DataIntegrityError` naming the file and both hashes: raw files, context tables and registered
