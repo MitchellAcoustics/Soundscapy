@@ -57,9 +57,13 @@ if TYPE_CHECKING:
 __all__ = ["export_run", "read_coordinates", "read_run", "run", "save_run"]
 
 _KINDS: Final[tuple[ResultKind, ...]] = get_args(ResultKind)
+# True for every run: a dataset's status run, which add_dataset saves, is made by no
+# operation run() runs, and a run stays listed, so saving it again needs overwrite=True.
 _CHANGED_HINT: Final = (
-    "the run's files were changed after it was saved; save the result again, or run the "
-    "operation again"
+    "the run's files were changed after it was saved; restore them from a copy of the "
+    "project, or save the result again with save_run(..., overwrite=True), which replaces "
+    "the run whole (for a dataset's status run, the survey open_dataset returns; a run that "
+    "run() made, run(..., overwrite=True) makes and saves again)"
 )
 
 
@@ -214,7 +218,8 @@ def read_run(project: str | os.PathLike[str], name: str) -> Table:
     ProjectFormatError
         If ``project`` is not a project; if the run's folder does not hold exactly one
         sidecar, or its sidecar or parquet file is missing (the message names it, and the
-        hint says to save the result again, which replaces the run whole); if the
+        hint says to restore the run's files from a copy of the project, or to save the
+        result again with ``overwrite=True``, which replaces the run whole); if the
         sidecar is not UTF-8 JSON describing the table, or its settings do not validate; or
         if the run's files are missing, or the sidecar's bytes, or the table's hash or
         columns, are not the ones the manifest and the sidecar record, because of a change

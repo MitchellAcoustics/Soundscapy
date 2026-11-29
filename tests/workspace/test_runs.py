@@ -394,7 +394,10 @@ def test_a_run_without_its_sidecar_is_refused_and_saved_again_as_its_hint_says(
         (folder / "status.json").unlink()
     with pytest.raises(ProjectFormatError, match=re.escape(repr(str(folder)))) as err:
         read_run(root, "isd-status")
-    assert "save the result again" in err.value.hint
+    # The run is still listed, so saving it again without overwrite=True is refused.
+    assert "save_run(..., overwrite=True)" in err.value.hint
+    with pytest.raises(RunExistsError):
+        save_run(root, "isd-status", isd_survey)
     save_run(root, "isd-status", isd_survey, overwrite=True)
     assert read_run(root, "isd-status").frame.shape[0] == isd_survey.n()
 

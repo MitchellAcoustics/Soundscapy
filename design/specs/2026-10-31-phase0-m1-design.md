@@ -2497,9 +2497,11 @@ hint that is true for its kind. Any of them can be restored from a copy of the p
 that, a context table is added again with `add_table(..., overwrite=True)`, a missing registered
 file is registered again from the same file (an edited one is registered under a new version
 to keep the edit), a raw file's export is added under another dataset name (the dataset's own
-name stays taken), and a run is saved again. Raw files and registered files are never moved by
-a change once the manifest lists them, so their readers report one that is missing or changed
-as an edit without checking for a change.
+name stays taken), and a run, which stays listed, is saved again with
+`save_run(..., overwrite=True)`: a dataset's status run from the survey `open_dataset` returns,
+as `run` cannot make it, while a run `run` made can be made again with `run(..., overwrite=True)`.
+Raw files and registered files are never moved by a change once the manifest lists them, so their
+readers report one that is missing or changed as an edit without checking for a change.
 
 **Names.** A dataset or run name, and the name and version a registered file declares, is 1 to
 64 ASCII letters, digits, `.`, `_` or `-`, starting with a letter or digit, not ending in `.`,

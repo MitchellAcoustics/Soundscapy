@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import tomllib
 import unicodedata
 from pathlib import Path
@@ -252,6 +253,26 @@ def test_an_export_whose_file_name_windows_cannot_hold_is_refused(root, tmp_path
         add_dataset(root, "survey", source, _mapping())
     assert "rename" in err.value.hint
     assert project_files(root) == before
+
+
+@pytest.mark.parametrize("lost", ["sidecar", "folder"])
+def test_a_lost_status_run_is_saved_again_as_its_hint_says(root, small, lost):
+    added = add_dataset(root, "small", small, _mapping())
+    folder = root / "runs" / "small-status"
+    if lost == "folder":
+        shutil.rmtree(folder)
+    else:
+        (folder / "status.json").unlink()
+    with pytest.raises(ProjectFormatError, match=re.escape(repr(str(folder)))) as err:
+        read_run(root, "small-status")
+    # run() runs no operation that makes a status run, so the hint gives the survey to save.
+    assert "save_run(..., overwrite=True)" in err.value.hint
+    assert "open_dataset" in err.value.hint
+    save_run(root, "small-status", open_dataset(root, "small"), overwrite=True)
+    assert (
+        read_run(root, "small-status").frame["ssp_reasons"].tolist()
+        == (_status(added)["ssp_reasons"])
+    )
 
 
 def test_a_run_holding_the_status_run_name_is_not_replaced(root, small):
