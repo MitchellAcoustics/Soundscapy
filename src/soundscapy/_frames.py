@@ -947,7 +947,7 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
         If the file is not parquet pyarrow can read, as when it was changed or damaged
         after it was written; if a column's values cannot be restored as its kind, as when
         another tool rewrote it in a type the kind does not describe; or if its columns are
-        not those of ``columns``, in that order.
+        not those of ``columns``, in that order, or two of them share a name.
     """
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -961,10 +961,12 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
     # rewritten in a type its kind does not describe fails as numpy and pandas restore it:
     # text read as float64 or Int64 (ValueError) or as boolean (TypeError), an infinity read
     # as Int64 (OverflowError), lists read as boolean (IndexError), anything but timestamps
-    # read as datetime64 (TypeError, from _restored). The open stays outside the try, so a
-    # missing file is FileNotFoundError, never a damaged file. Running out of memory says
-    # nothing about the file, so pyarrow's ArrowMemoryError (a MemoryError as well as an
-    # ArrowException) goes to the caller as it was raised.
+    # read as datetime64 (TypeError, from _restored). A column name the file repeats fails
+    # as a KeyError when the column is looked up by name, and on pyarrow 16 so does a stored
+    # zone no tz database holds (later pyarrow raises ArrowInvalid). The open stays outside
+    # the try, so a missing file is FileNotFoundError, never a damaged file. Running out of
+    # memory says nothing about the file, so pyarrow's ArrowMemoryError (a MemoryError as
+    # well as an ArrowException) goes to the caller as it was raised.
     with Path(path).open("rb") as source:  # a file object, as in write_parquet
         try:
             # One file's reader, not read_table: read_table scans with pyarrow's dataset
@@ -985,6 +987,7 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
             TypeError,
             OverflowError,
             IndexError,
+            KeyError,
         ) as err:
             msg = f"{os.fspath(path)!r} is not a parquet file pyarrow can read: {err}"
             raise FileFormatError(msg, hint=_DAMAGED_HINT) from err

@@ -379,6 +379,20 @@ def test_a_column_whose_values_cannot_take_its_kind_raises_naming_the_file(tmp_p
     assert "changed or damaged" in err.value.hint
 
 
+def test_timestamps_in_a_zone_no_tz_database_holds_raise_naming_the_file(tmp_path):
+    # The zone is stored with the column, so a rewritten or damaged file can name one that
+    # does not exist. pyarrow 16 fails on it as a KeyError (pytz's UnknownTimeZoneError),
+    # later pyarrow as ArrowInvalid; either way it reads as a changed file.
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "table.parquet"
+    when = pa.array([_EPOCH_NANOSECONDS // 1000, None], type=pa.timestamp("us", tz="Europe/Londoz"))
+    pq.write_table(pa.table({"a": when}), path)
+    with pytest.raises(FileFormatError, match=re.escape(repr(str(path)))) as err:
+        read_parquet(path, (_ZONED,))
+    assert "changed or damaged" in err.value.hint
+
+
 def test_a_datetime_column_stored_in_another_unit_or_as_nulls_reads_back_in_its_kind(tmp_path):
     # Timestamps in another unit or zone convert to the kind's, and a column of only nulls
     # (which a tool may store without a type) is all NaT.
@@ -464,3 +478,15 @@ def test_reading_refuses_a_file_whose_columns_differ_from_the_kinds(tmp_path):
     write_parquet(pd.DataFrame({"a": [1.0]}), path)
     with pytest.raises(FileFormatError, match=re.escape(repr(str(path)))):
         read_parquet(path, (PlainColumn(name="b", kind="float64"),))
+
+
+@pytest.mark.parametrize("times", [1, 2], ids=["kinds-name-it-once", "kinds-repeat-it"])
+def test_a_file_that_repeats_a_column_name_raises_naming_the_file(tmp_path, times):
+    # write_parquet refuses a frame that repeats a column name, so a file that does was
+    # rewritten by another tool, even when its recorded kinds were edited to repeat it too.
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "table.parquet"
+    pq.write_table(pa.Table.from_arrays([pa.array([1.0]), pa.array([2.0])], names=["a", "a"]), path)
+    with pytest.raises(FileFormatError, match=re.escape(repr(str(path)))):
+        read_parquet(path, (PlainColumn(name="a", kind="float64"),) * times)
