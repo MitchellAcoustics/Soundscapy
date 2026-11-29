@@ -68,7 +68,14 @@ _GIT = shutil.which("git")
 
 
 @pytest.mark.skipif(_GIT is None, reason="git is not on PATH")
-def test_a_git_clone_that_converts_line_ends_keeps_the_manifest_and_staging_bytes(tmp_path):
+def test_a_git_clone_that_converts_line_ends_keeps_the_manifest_and_staging_bytes(
+    tmp_path, monkeypatch
+):
+    # As git exports them to a hook's commands, which may run these tests, here naming a
+    # repository the git calls below must leave alone.
+    hook_repository = tmp_path / "hook-repository.git"
+    monkeypatch.setenv("GIT_DIR", str(hook_repository))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(hook_repository / "index"))
     root = init_project(tmp_path / "study")
     # What a change killed mid-commit leaves, which a project can be committed with: settling
     # it compares manifest.json's bytes with the journal's hash, and puts the old copy back.
@@ -80,10 +87,14 @@ def test_a_git_clone_that_converts_line_ends_keeps_the_manifest_and_staging_byte
         (root / relpath).parent.mkdir(parents=True, exist_ok=True)
         (root / relpath).write_bytes(data)
     kept = {"manifest.json": (root / "manifest.json").read_bytes(), **staged}
-    # The user's and the system's git settings are left out, so only these apply.
+    # The user's and the system's git settings are left out, so only these apply. So is
+    # every inherited GIT_ variable: git exports GIT_DIR and GIT_INDEX_FILE to a hook's
+    # commands, and with them these git calls would commit to that repository instead, and
+    # GIT_CONFIG_PARAMETERS would pass a parent's "git -c" settings on.
     empty = tmp_path / "gitconfig"
     empty.write_bytes(b"")
-    env = {**os.environ, "GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1"}
+    inherited = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    env = inherited | {"GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1"}
     author = ["-c", "user.name=soundscapy", "-c", "user.email=tests@example.invalid"]
 
     def git(*args: str) -> None:
@@ -100,6 +111,7 @@ def test_a_git_clone_that_converts_line_ends_keeps_the_manifest_and_staging_byte
     assert b"\r\n" in (clone / "settings.toml").read_bytes()
     for relpath, data in kept.items():
         assert (clone / relpath).read_bytes() == data, relpath
+    assert not hook_repository.exists()
 
 
 @pytest.mark.usefixtures("windows_newlines")
