@@ -341,14 +341,28 @@ def test_reading_a_damaged_file_raises_a_file_format_error_naming_it(tmp_path, d
     assert "changed or damaged" in err.value.hint
 
 
+_ZONED = DatetimeColumn(name="a", kind="datetime64", unit="us", zone="Europe/London")
+_NAIVE = DatetimeColumn(name="a", kind="datetime64", unit="us", zone="")
+# 2020-06-01 07:00 UTC in nanoseconds since the epoch: read in the kind's microseconds
+# instead, it lands in the year 52386.
+_EPOCH_NANOSECONDS = 1_590_994_800_000_000_000
+
+
 @pytest.mark.parametrize(
     ("values", "kind"),
     [
-        pytest.param(["x", None, "y"], "float64", id="text-as-float64"),
-        pytest.param(["x", None, "y"], "Int64", id="text-as-Int64"),
-        pytest.param(["x", None, "y"], "boolean", id="text-as-boolean"),
-        pytest.param([math.inf, None], "Int64", id="infinity-as-Int64"),
-        pytest.param([[True], [False]], "boolean", id="lists-as-boolean"),
+        pytest.param(["x", None, "y"], PlainColumn(name="a", kind="float64"), id="text-as-float64"),
+        pytest.param(["x", None, "y"], PlainColumn(name="a", kind="Int64"), id="text-as-Int64"),
+        pytest.param(["x", None, "y"], PlainColumn(name="a", kind="boolean"), id="text-as-boolean"),
+        pytest.param([math.inf, None], PlainColumn(name="a", kind="Int64"), id="infinity-as-Int64"),
+        pytest.param(
+            [[True], [False]], PlainColumn(name="a", kind="boolean"), id="lists-as-boolean"
+        ),
+        # Integers and text carry no unit or zone of their own, so a datetime kind cannot
+        # take them, with or without a null among them.
+        pytest.param([_EPOCH_NANOSECONDS, None], _ZONED, id="epoch-integers-as-zoned-datetime64"),
+        pytest.param([_EPOCH_NANOSECONDS // 1000, 1], _NAIVE, id="epoch-integers-as-datetime64"),
+        pytest.param(["2020-06-01 08:00", None], _NAIVE, id="text-as-datetime64"),
     ],
 )
 def test_a_column_whose_values_cannot_take_its_kind_raises_naming_the_file(tmp_path, values, kind):
@@ -359,13 +373,56 @@ def test_a_column_whose_values_cannot_take_its_kind_raises_naming_the_file(tmp_p
     path = tmp_path / "table.parquet"
     pq.write_table(pa.table({"a": pa.array(values)}), path)
     with pytest.raises(FileFormatError, match=re.escape(repr(str(path)))) as err:
-        read_parquet(path, (PlainColumn(name="a", kind=kind),))
+        read_parquet(path, (kind,))
     assert "changed or damaged" in err.value.hint
+
+
+def test_a_datetime_column_stored_in_another_unit_or_as_nulls_reads_back_in_its_kind(tmp_path):
+    # Timestamps in another unit or zone convert to the kind's, and a column of only nulls
+    # (which a tool may store without a type) is all NaT.
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "table.parquet"
+    when = pa.array([_EPOCH_NANOSECONDS, None], type=pa.timestamp("ns", tz="UTC"))
+    pq.write_table(pa.table({"when": when, "none": pa.nulls(2)}), path)
+    kinds = (
+        DatetimeColumn(name="when", kind="datetime64", unit="us", zone="Europe/London"),
+        DatetimeColumn(name="none", kind="datetime64", unit="us", zone=""),
+    )
+    expected = pd.DataFrame(
+        {
+            "when": pd.Series(
+                [pd.Timestamp("2020-06-01 08:00", tz="Europe/London"), None],
+                dtype="datetime64[us, Europe/London]",
+            ),
+            "none": pd.Series([None, None], dtype="datetime64[us]"),
+        }
+    )
+    assert_frame_equal(read_parquet(path, kinds), expected, check_dtype=True)
 
 
 def test_a_missing_file_is_not_found_rather_than_damaged(tmp_path):
     with pytest.raises(FileNotFoundError):
         read_parquet(tmp_path / "missing.parquet", (PlainColumn(name="a", kind="float64"),))
+
+
+def test_running_out_of_memory_while_reading_is_not_reported_as_a_damaged_file(
+    tmp_path, monkeypatch
+):
+    # The file is good and writing it again would not help, so the memory error reaches
+    # the caller as pyarrow raised it. pyarrow's is a MemoryError and an ArrowException.
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
+    path = tmp_path / "table.parquet"
+    columns = write_parquet(pd.DataFrame({"a": [1.0]}), path)
+
+    def out_of_memory(_source):
+        msg = "malloc of size 1073741824 failed"
+        raise pa.ArrowMemoryError(msg)
+
+    monkeypatch.setattr(pq, "read_table", out_of_memory)
+    with pytest.raises(pa.ArrowMemoryError, match="malloc of size 1073741824 failed"):
+        read_parquet(path, columns)
 
 
 def test_reading_refuses_a_file_whose_columns_differ_from_the_kinds(tmp_path):

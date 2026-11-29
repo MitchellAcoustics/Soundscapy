@@ -894,6 +894,13 @@ def _restored(column: pa.ChunkedArray, kind: ColumnKind) -> ArrayLike:
             column.to_pylist(), categories=list(kind.categories), ordered=kind.ordered
         )
     if isinstance(kind, DatetimeColumn):
+        # Only timestamps carry a unit and a zone to convert from; anything else would be
+        # guessed at. Integers would be read in the kind's unit (epoch nanoseconds read as
+        # microseconds land in the year 52386, which frame_hash cannot take) and text
+        # parsed as dates.
+        if not (pa.types.is_timestamp(column.type) or pa.types.is_null(column.type)):
+            msg = f"column {kind.name!r} holds {column.type} values, not timestamps"
+            raise TypeError(msg)
         dtype = (
             pd.DatetimeTZDtype(unit=kind.unit, tz=kind.zone)
             if kind.zone
@@ -953,8 +960,11 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
     # text, when a name or a value is decoded (UnicodeDecodeError, a ValueError). A column
     # rewritten in a type its kind does not describe fails as numpy and pandas restore it:
     # text read as float64 or Int64 (ValueError) or as boolean (TypeError), an infinity read
-    # as Int64 (OverflowError), lists read as boolean (IndexError). The open stays outside
-    # the try, so a missing file is FileNotFoundError, never a damaged file.
+    # as Int64 (OverflowError), lists read as boolean (IndexError), anything but timestamps
+    # read as datetime64 (TypeError, from _restored). The open stays outside the try, so a
+    # missing file is FileNotFoundError, never a damaged file. Running out of memory says
+    # nothing about the file, so pyarrow's ArrowMemoryError (a MemoryError as well as an
+    # ArrowException) goes to the caller as it was raised.
     with Path(path).open("rb") as source:  # a file object, as in write_parquet
         try:
             table = pq.read_table(source)
@@ -963,6 +973,8 @@ def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) ->
                 restored = {
                     column.name: _restored(table.column(column.name), column) for column in columns
                 }
+        except MemoryError:
+            raise
         except (
             pa.ArrowException,
             OSError,
