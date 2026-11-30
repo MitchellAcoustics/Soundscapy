@@ -294,12 +294,17 @@ def read_settings_file(path: str | os.PathLike[str]) -> tuple[str, Sections]:
     Raises
     ------
     SettingsError
-        If the file does not exist, is not valid TOML, has no ``extends``, has a top-level
-        key that is not ``extends`` or a section name, or a section that is not a table.
-        Every message names the path.
+        If the file does not exist, is not UTF-8 text, is not valid TOML, has no
+        ``extends``, has a top-level key that is not ``extends`` or a section name, or a
+        section that is not a table. Every message names the path.
     """
     name = os.fspath(path)
-    text = read_user_file(path, what="settings file", error=SettingsError)
+    text = read_user_file(
+        path,
+        what="settings file",
+        error=SettingsError,
+        missing_hint="check the path; save_settings writes a settings file",
+    )
     raw = parse_toml(text, source=f"settings file {name}")
     unknown = sorted(key for key in raw if key != EXTENDS and key not in SECTIONS)
     if unknown:
@@ -457,8 +462,8 @@ def resolve_settings(
     DataReferenceError
         If the profile does not ship.
     SettingsError
-        If ``settings`` has the wrong type, the settings file is invalid, or the merged
-        settings fail validation; the message keeps the field path.
+        If ``settings`` has the wrong type, the settings file is missing, not UTF-8 text or
+        invalid, or the merged settings fail validation; the message keeps the field path.
     ProfileConstraintError
         If a field the profile locks resolved to another value than the profile's; the
         message names the field and suggests ``profile="sal-2026"``.

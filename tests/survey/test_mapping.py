@@ -43,7 +43,8 @@ from soundscapy.survey.mapping import (
     read_mapping,
     write_mapping,
 )
-from tests._helpers import INDOOR, LABELS, indoor_instruments, raw_mapping
+from soundscapy.survey.read import read_survey
+from tests._helpers import INDOOR, LABELS, indoor_instruments, raw_mapping, write_csv
 
 FIXTURES = Path(__file__).parent / "fixtures"
 MINIMAL = FIXTURES / "minimal_mapping.toml"
@@ -364,6 +365,29 @@ def test_read_mapping_bad_toml_raises(tmp_path):
     path.write_text("schema = ", encoding="utf-8")
     with pytest.raises(MappingError, match=re.escape("bad.toml")):
         read_mapping(path)
+
+
+def test_read_mapping_of_a_missing_file_names_it_and_says_how_to_write_one(tmp_path):
+    missing = tmp_path / "mapping.toml"
+    with pytest.raises(MappingError, match=re.escape(repr(str(missing)))) as err:
+        read_mapping(missing)
+    assert "write_mapping" in err.value.hint
+
+
+def test_read_mapping_of_a_file_that_is_not_utf8_names_it_and_says_to_resave_it(tmp_path):
+    path = tmp_path / "mapping.toml"
+    path.write_bytes(b'instrument = "SATP"\nlanguage = "fr\xe9"\n')  # é in Latin-1
+    with pytest.raises(MappingError, match=re.escape(repr(str(path)))) as err:
+        read_mapping(path)
+    assert "UTF-8" in str(err.value)
+    assert "UTF-8" in err.value.hint
+
+
+def test_read_survey_with_a_missing_mapping_file_raises_mapping_error(tmp_path):
+    source = write_csv(tmp_path, "ID,PAQ1", "r1,3")
+    missing = tmp_path / "mapping.toml"
+    with pytest.raises(MappingError, match=re.escape(repr(str(missing)))):
+        read_survey(source, missing)
 
 
 def test_read_mapping_keeps_field_path(tmp_path):

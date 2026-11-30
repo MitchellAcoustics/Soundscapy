@@ -27,7 +27,7 @@ from soundscapy._model import (
     read_user_file,
     versioned_label,
 )
-from soundscapy.errors import DataReferenceError
+from soundscapy.errors import DataReferenceError, SettingsError
 
 __all__ = [
     "EQUAL",
@@ -311,10 +311,12 @@ def read_angle_set(path: str | os.PathLike[str]) -> AngleSet:
     DataReferenceError
         If the file does not exist.
     SettingsError
-        If the file is not valid TOML or fails validation; the message names the file and
-        keeps pydantic's field paths.
+        If the file is not UTF-8 text, is not valid TOML or fails validation; the message
+        names the file and keeps pydantic's field paths.
     """
-    text = read_user_file(path, what="angle set file", error=DataReferenceError)
+    text = read_user_file(
+        path, what="angle set file", error=DataReferenceError, invalid=SettingsError
+    )
     return from_toml(AngleSet, text, context=f"angle set {os.fspath(path)!r}")
 
 

@@ -328,8 +328,18 @@ def from_toml(
     return validate(cls, table, error=error, context=context)
 
 
-def read_user_file(path: str | os.PathLike[str], *, what: str, error: type[SoundscapyError]) -> str:
+def read_user_file(
+    path: str | os.PathLike[str],
+    *,
+    what: str,
+    error: type[SoundscapyError],
+    missing_hint: str = "",
+    invalid: type[SoundscapyError] | None = None,
+) -> str:
     """Read a user's text file, UTF-8 encoded.
+
+    A user may have deleted the file or re-saved it in another encoding, so both are
+    reported as soundscapy errors naming the file.
 
     Parameters
     ----------
@@ -339,6 +349,10 @@ def read_user_file(path: str | os.PathLike[str], *, what: str, error: type[Sound
         What the file holds, such as ``"settings file"``; it starts the error message.
     error : type[SoundscapyError]
         The error raised when the file does not exist.
+    missing_hint : str, optional
+        The hint for a file that does not exist, such as how to write one.
+    invalid : type[SoundscapyError], optional
+        The error raised when the file is not UTF-8 text; ``error`` by default.
 
     Returns
     -------
@@ -348,13 +362,19 @@ def read_user_file(path: str | os.PathLike[str], *, what: str, error: type[Sound
     Raises
     ------
     SoundscapyError
-        ``error``, if ``path`` is not a file; the message names the path.
+        ``error``, if ``path`` is not a file; ``invalid``, if it is not UTF-8 text, with a
+        hint to re-save it as UTF-8. The message names the path.
     """
     file = Path(path)
+    name = os.fspath(path)
     if not file.is_file():
-        msg = f"{what} {os.fspath(path)!r} does not exist"
-        raise error(msg)
-    return file.read_text(encoding="utf-8")
+        msg = f"{what} {name!r} does not exist"
+        raise error(msg, hint=missing_hint)
+    try:
+        return file.read_text(encoding="utf-8")
+    except UnicodeDecodeError as err:
+        msg = f"{what} {name!r} is not UTF-8 text: {err}"
+        raise (invalid or error)(msg, hint=f"re-save the {what} as UTF-8") from err
 
 
 # --- Settings layers (spec 6.3.4, ranks 1 and 2) -------------------------------------------------

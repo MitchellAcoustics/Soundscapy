@@ -130,6 +130,13 @@ def test_read_angle_set_invalid_toml(tmp_path):
         read_angle_set(path)
 
 
+def test_read_angle_set_file_that_is_not_utf8_is_invalid(tmp_path):
+    path = tmp_path / "latin1.toml"
+    path.write_bytes(b'name = "caf\xe9"\n')  # é in Latin-1
+    with pytest.raises(SettingsError, match=re.escape(repr(str(path)))):
+        read_angle_set(path)
+
+
 def test_read_angle_set_missing_file(tmp_path):
     with pytest.raises(DataReferenceError, match=re.escape("missing.toml")):
         read_angle_set(tmp_path / "missing.toml")

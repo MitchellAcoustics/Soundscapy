@@ -52,6 +52,14 @@ def test_read_circumplex_missing_file_raises_naming_the_path(tmp_path):
         read_circumplex(path)
 
 
+def test_read_circumplex_file_that_is_not_utf8_is_invalid_and_names_the_path(tmp_path):
+    path = tmp_path / "latin1.toml"
+    path.write_bytes(INDOOR_FILE.read_bytes() + b"# caf\xe9\n")  # é in Latin-1
+    with pytest.raises(SettingsError, match=re.escape(repr(str(path)))) as info:
+        read_circumplex(path)
+    assert "UTF-8" in info.value.hint
+
+
 def test_read_circumplex_invalid_file_raises_naming_the_path(tmp_path):
     path = tmp_path / "bad.toml"
     text = INDOOR_FILE.read_text(encoding="utf-8").replace("angle_deg = 60.0", "angle_deg = 400.0")

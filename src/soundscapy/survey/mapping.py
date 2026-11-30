@@ -20,7 +20,15 @@ import pydantic
 import tomlkit
 from pydantic import Field, StrictFloat, StrictStr, ValidationInfo, model_validator
 
-from soundscapy._model import FloatPairs, FrozenModel, StrPairs, _to_pairs, parse_toml, validate
+from soundscapy._model import (
+    FloatPairs,
+    FrozenModel,
+    StrPairs,
+    _to_pairs,
+    parse_toml,
+    read_user_file,
+    validate,
+)
 from soundscapy.errors import CodingError, MappingError, _shown
 from soundscapy.instrument import Circumplex, Scale
 from soundscapy.instrument.lookup import INSTRUMENTS_KEY, find_circumplex
@@ -625,8 +633,9 @@ def read_mapping(path: str | os.PathLike[str]) -> SurveyMapping:
     Raises
     ------
     MappingError
-        If the file is not valid TOML, holds a blank value (a TODO left in a draft), or
-        fails validation; the message keeps pydantic's field paths.
+        If the file does not exist or is not UTF-8 text (the hint says what to do), is not
+        valid TOML, holds a blank value (a TODO left in a draft), or fails validation; the
+        message names the file and keeps pydantic's field paths.
     DataReferenceError
         If the instrument does not ship.
     DataIntegrityError
@@ -639,7 +648,12 @@ def _read_mapping(
     path: str | os.PathLike[str], *, instruments: Instruments | None
 ) -> SurveyMapping:
     """``read_mapping``, resolving the instrument among ``instruments`` before the shipped ones."""
-    text = Path(path).read_text(encoding="utf-8")
+    text = read_user_file(
+        path,
+        what="mapping file",
+        error=MappingError,
+        missing_hint="check the path; write_mapping() writes a mapping file",
+    )
     data = parse_toml(text, error=MappingError, source=os.fspath(path))
     _check_no_blanks(data, "")  # before validation, which would hide a blank behind its own error
     return validate(

@@ -383,7 +383,7 @@ def read_survey(
         If ``source`` is not a path, or ``mapping`` is neither a mapping nor a path.
     SettingsError
         If ``read_options`` or a settings argument has the wrong type or fails validation,
-        or the settings file is missing or invalid.
+        or the settings file is missing, not UTF-8 text or invalid.
     DataReferenceError
         If ``profile`` names no shipped profile; the message lists the shipped ones.
     ProfileConstraintError
@@ -393,8 +393,9 @@ def read_survey(
     EncodingError
         If the file cannot be decoded.
     MappingError
-        If the mapping file is invalid, a mapped column is not in the header, a key part
-        holds ``/``, or a language text is not an ISO 639-3 code after coding.
+        If the mapping file is missing, not UTF-8 text or invalid, a mapped column is not
+        in the header, a key part holds ``/``, or a language text is not an ISO 639-3 code
+        after coding.
     ColumnCollisionError
         If a column name starts with ``ssp_``.
     MissingResponseIdError
@@ -471,8 +472,8 @@ def resolve_import_settings(
     Raises
     ------
     SettingsError
-        If an argument has the wrong type, the settings file is invalid, or the merged
-        settings fail validation.
+        If an argument has the wrong type, the settings file is missing, not UTF-8 text or
+        invalid, or the merged settings fail validation.
     DataReferenceError
         If ``profile`` or the file's ``extends`` names no shipped profile.
     ProfileConstraintError
