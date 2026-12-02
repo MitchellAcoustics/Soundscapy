@@ -1187,7 +1187,7 @@ which is why the integrity error is `DataIntegrityError` (not `IntegrityError`, 
 
 | Class | Built-in | Raised when |
 |---|---|---|
-| `MappingError` | ValueError | mapping invalid or incomplete; unknown construct key; bad language code; a mapping file that is missing or not UTF-8 text (names the file, with a hint). Amended at the S4 re-check (applied 2026-11-30) |
+| `MappingError` | ValueError | mapping invalid or incomplete; unknown construct key; bad language code; a mapping file that is missing, unreadable, not UTF-8 text or starts with a byte-order mark (names the file, with a hint). Amended at the S4 re-check (applied 2026-11-30) |
 | `CodingError` | ValueError | text matches no missing token, value-map key or number |
 | `EncodingError` | ValueError | a survey export or context table fails to decode (hint: `encoding="cp1252"`); a TOML file a user edits raises its own class instead (`MappingError`, `SettingsError`). Amended at the S4 re-check (applied 2026-11-30) |
 | `FileFormatError` | ValueError | delimiter cannot be resolved; unknown suffix; multi-sheet workbook without `ReadOptions.sheet` |
@@ -1199,7 +1199,7 @@ which is why the integrity error is `DataIntegrityError` (not `IntegrityError`, 
 | `UncoveredLanguageError`, `LowConfidenceLanguageError` | ValueError | §6.8.3; the uncovered message names a tier-only language's tier |
 | `FormulationError` | ValueError | `iso2019` on a scale other than 1..5 or with non-nominal angles (`canonical` and `aletta2024` accept any scale and any non-degenerate angles); any formulation given angles whose Σ\|cos θ_i\| or Σ\|sin θ_i\| is below 1e-9 (§6.9.1; amended at S1 plan review, 2026-10-31) |
 | `ProfileConstraintError` | ValueError | §6.3.4 |
-| `SettingsError` | ValueError | a settings file or section fails validation; a settings file that is missing or not UTF-8 text (names the file, with a hint); a circumplex or angle set file that is not UTF-8 text. Amended at the S4 re-check (applied 2026-11-30) |
+| `SettingsError` | ValueError | a settings file or section fails validation; a settings file that is missing, unreadable, not UTF-8 text or starts with a byte-order mark (names the file, with a hint); a circumplex or angle set file that is not UTF-8 text. Amended at the S4 re-check (applied 2026-11-30) |
 | `DataReferenceError` | LookupError | unknown circumplex, angle set, profile or dataset version |
 | `SmallSampleError` | ValueError | §6.12, §6.15 |
 | `DensityEstimationError` | ValueError | collinear or identical points |

@@ -362,19 +362,29 @@ def read_user_file(
     Raises
     ------
     SoundscapyError
-        ``error``, if ``path`` is not a file; ``invalid``, if it is not UTF-8 text, with a
-        hint to re-save it as UTF-8. The message names the path.
+        ``error``, if ``path`` does not exist, is not a file or cannot be read;
+        ``invalid``, if it is not UTF-8 text or starts with a byte-order mark, with a hint
+        to re-save it. The message names the path.
     """
     file = Path(path)
     name = os.fspath(path)
     if not file.is_file():
-        msg = f"{what} {name!r} does not exist"
+        problem = "is not a file" if file.exists() else "does not exist"
+        msg = f"{what} {name!r} {problem}"
         raise error(msg, hint=missing_hint)
     try:
-        return file.read_text(encoding="utf-8")
+        text = file.read_text(encoding="utf-8")
     except UnicodeDecodeError as err:
         msg = f"{what} {name!r} is not UTF-8 text: {err}"
         raise (invalid or error)(msg, hint=f"re-save the {what} as UTF-8") from err
+    except OSError as err:  # unreadable, or removed since the check above
+        msg = f"{what} {name!r} cannot be read: {err.strerror or err}"
+        raise error(msg) from err
+    if text.startswith("\ufeff"):  # TOML allows no byte-order mark; tomllib would say only 1:1
+        msg = f"{what} {name!r} starts with a byte-order mark"
+        hint = f"re-save the {what} as UTF-8 without a byte-order mark"
+        raise (invalid or error)(msg, hint=hint)
+    return text
 
 
 # --- Settings layers (spec 6.3.4, ranks 1 and 2) -------------------------------------------------

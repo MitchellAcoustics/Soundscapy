@@ -235,3 +235,35 @@ def test_unset_sentinel():
 def test_pairs_reject_malformed_input(bad):
     with pytest.raises(ValidationError):
         _Rec.model_validate({"names": bad})
+
+
+# --- read_user_file ---------------------------------------------------------------------------
+
+
+def test_read_user_file_refuses_a_byte_order_mark_with_a_hint_to_resave(tmp_path):
+    # Notepad's "UTF-8 with BOM": tomllib would report only "Invalid statement" at 1:1.
+    path = tmp_path / "settings.toml"
+    path.write_bytes(b'\xef\xbb\xbfextends = "sal-2026"\n')
+    with pytest.raises(SettingsError, match="byte-order mark") as err:
+        _model.read_user_file(path, what="settings file", error=SettingsError)
+    assert repr(str(path)) in str(err.value)
+    assert "without a byte-order mark" in err.value.hint
+
+
+def test_read_user_file_names_a_folder_as_not_a_file(tmp_path):
+    with pytest.raises(SettingsError, match="is not a file"):
+        _model.read_user_file(tmp_path, what="settings file", error=SettingsError)
+
+
+def test_read_user_file_turns_an_os_error_into_the_error_naming_the_file(tmp_path, monkeypatch):
+    path = tmp_path / "settings.toml"
+    path.write_text("", encoding="utf-8")
+
+    def refuse(*_args: object, **_kwargs: object) -> str:
+        msg = "Permission denied"
+        raise PermissionError(msg)
+
+    monkeypatch.setattr(type(path), "read_text", refuse)
+    with pytest.raises(SettingsError, match=r"cannot be read: Permission denied") as err:
+        _model.read_user_file(path, what="settings file", error=SettingsError)
+    assert repr(str(path)) in str(err.value)
