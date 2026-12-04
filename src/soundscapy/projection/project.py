@@ -418,8 +418,8 @@ def project(
     ------
     SettingsError
         If ``formulation``, ``angles``, an override or ``settings`` is not a value this
-        version accepts, the settings file is missing or invalid, or ``angle_sets`` lists
-        one label twice.
+        version accepts, the settings file is missing, not UTF-8 text or invalid, or
+        ``angle_sets`` lists one label twice.
     DataReferenceError
         If ``profile`` names no shipped profile (the message lists the shipped ones); or if
         a named set is neither passed, registered nor shipped, or is for another

@@ -305,6 +305,16 @@ def test_settings_file_missing_or_invalid_names_the_path(tmp_path):
         _projection(settings=broken)
 
 
+def test_settings_file_that_is_not_utf8_names_the_path_and_says_to_resave_it(tmp_path):
+    path = tmp_path / "settings.toml"
+    path.write_bytes(b'extends = "sal-2026"\n# caf\xe9\n')  # é in Latin-1
+    with pytest.raises(SettingsError, match=re.escape(repr(str(path)))) as err:
+        read_settings_file(path)
+    assert "UTF-8" in err.value.hint
+    with pytest.raises(SettingsError, match=re.escape(repr(str(path)))):
+        _projection(settings=path)
+
+
 def test_settings_file_section_must_be_a_table(tmp_path):
     path = write_text(tmp_path, 'extends = "sal-2026"\nprojection = 3\n')
     with pytest.raises(SettingsError, match="projection"):

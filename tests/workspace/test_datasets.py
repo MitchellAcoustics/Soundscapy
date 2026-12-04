@@ -23,6 +23,7 @@ from soundscapy.errors import (
     ProjectFormatError,
     RunExistsError,
     ScaleViolationError,
+    SettingsError,
 )
 from soundscapy.provenance import hash_bytes, hash_file, hash_json
 from soundscapy.survey import read as survey_read
@@ -468,4 +469,38 @@ def test_an_export_rewritten_while_it_is_parsed_is_refused(root, small, monkeypa
         add_dataset(root, "small", small, _mapping())
     assert hash_bytes(exported) in str(err.value)  # the hash it was read with, before parsing
     assert "no other program is writing to it" in err.value.hint
+    assert project_files(root) == before
+
+
+# --- Hand-edited files that cannot be read --------------------------------------------------------
+
+
+def _delete(path: Path) -> None:
+    path.unlink()
+
+
+def _write_latin1(path: Path) -> None:
+    # A text editor saving as Latin-1: é is the single byte 0xE9, which is not UTF-8.
+    path.write_bytes(path.read_bytes() + b"# caf\xe9\n")
+
+
+@pytest.mark.parametrize(
+    ("file", "error"),
+    [("mapping.toml", MappingError), ("settings.toml", SettingsError)],
+)
+@pytest.mark.parametrize("damage", [_delete, _write_latin1], ids=["deleted", "not-utf8"])
+def test_an_editable_file_that_cannot_be_read_is_named_on_open(root, small, file, error, damage):
+    add_dataset(root, "small", small, _mapping())
+    path = root / file if file == "settings.toml" else root / "datasets" / "small" / file
+    damage(path)
+    with pytest.raises(error, match=re.escape(repr(str(path)))) as err:
+        open_dataset(root, "small")
+    assert err.value.hint
+
+
+def test_add_dataset_with_a_missing_mapping_file_writes_nothing(root, small, tmp_path):
+    before = project_files(root)
+    missing = tmp_path / "mapping.toml"
+    with pytest.raises(MappingError, match=re.escape(repr(str(missing)))):
+        add_dataset(root, "small", small, missing)
     assert project_files(root) == before

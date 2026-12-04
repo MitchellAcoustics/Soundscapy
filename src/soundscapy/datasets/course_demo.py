@@ -68,7 +68,7 @@ def load(
         If a shipped file does not match its pinned hash.
     SettingsError
         If a settings argument has the wrong type or fails validation, or the settings
-        file is invalid.
+        file is missing, not UTF-8 text or invalid.
     ProfileConstraintError
         If a field the profile locks resolved to another value than the profile's.
 

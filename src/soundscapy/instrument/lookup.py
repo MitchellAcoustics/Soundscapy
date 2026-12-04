@@ -14,7 +14,7 @@ import os
 from typing import TYPE_CHECKING, Final
 
 from soundscapy._model import from_toml, read_user_file
-from soundscapy.errors import DataReferenceError
+from soundscapy.errors import DataReferenceError, SettingsError
 from soundscapy.instrument.angles import AngleSet, angle_set, angle_set_pin
 from soundscapy.instrument.circumplex import Circumplex, circumplex, circumplex_pin
 
@@ -199,8 +199,10 @@ def read_circumplex(path: str | os.PathLike[str]) -> Circumplex:
     DataReferenceError
         If the file does not exist.
     SettingsError
-        If the file is not valid TOML or fails validation; the message names the file and
-        keeps pydantic's field paths.
+        If the file is not UTF-8 text, is not valid TOML or fails validation; the message
+        names the file and keeps pydantic's field paths.
     """
-    text = read_user_file(path, what="circumplex file", error=DataReferenceError)
+    text = read_user_file(
+        path, what="circumplex file", error=DataReferenceError, invalid=SettingsError
+    )
     return from_toml(Circumplex, text, context=f"circumplex file {os.fspath(path)!r}")

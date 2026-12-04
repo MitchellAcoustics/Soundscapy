@@ -322,7 +322,8 @@ def add_dataset(
     TypeError
         If ``source`` is not a path, or ``mapping`` is neither a mapping nor a path.
     SettingsError
-        If ``read_options`` fails validation, or ``settings.toml`` is invalid.
+        If ``read_options`` fails validation, or ``settings.toml`` is missing, not UTF-8 text
+        or invalid; the message names the file.
     ScaleViolationError
         If a coded value lies outside its group's scale and ``settings.toml`` sets no
         ``on_scale_violation = "exclude"`` under ``[import]``; the hint names that setting,
@@ -456,13 +457,15 @@ def open_dataset(project: str | os.PathLike[str], name: str) -> Survey:
         If the project registers the circumplex the mapping names under a label this
         soundscapy also ships.
     SettingsError
-        If ``settings.toml`` is invalid.
+        If ``settings.toml`` is missing, not UTF-8 text or invalid; the message names the
+        file.
     ScaleViolationError
         If a coded value lies outside its group's scale and ``settings.toml`` sets no
         ``on_scale_violation = "exclude"`` under ``[import]``; the hint names that setting,
         which applies to every dataset in the project.
     MappingError, CodingError, DuplicateResponseIdError, MissingResponseIdError
-        As ``read_survey()`` raises them, for instance after an edit to ``mapping.toml``.
+        As ``read_survey()`` raises them, for instance after an edit to ``mapping.toml``;
+        ``MappingError`` also if ``mapping.toml`` is missing or not UTF-8 text, naming it.
 
     References
     ----------
@@ -541,7 +544,7 @@ def add_table(
     MappingError
         If the dataset's mapping names no column for ``level``, or the table has no such
         column; the message names the role or the column. Also if ``mapping.toml`` is
-        invalid.
+        missing, not UTF-8 text or invalid; the message names the file.
     FileFormatError
         If the file's suffix is neither ``.csv`` nor ``.tsv`` (``.txt`` and ``.xlsx``
         included), or the file is malformed.
@@ -723,7 +726,8 @@ def register_angle_set(project: str | os.PathLike[str], path: str | os.PathLike[
     DataReferenceError
         If the file does not exist.
     SettingsError
-        If the file is not valid TOML or fails validation; the message names the file.
+        If the file is not UTF-8 text, is not valid TOML or fails validation; the message
+        names the file.
     ProjectEntryExistsError
         If soundscapy ships an angle set or a circumplex of the set's name, in any version
         (the message names the shipped label); if the project registers an angle set of
@@ -797,7 +801,8 @@ def register_circumplex(project: str | os.PathLike[str], path: str | os.PathLike
     DataReferenceError
         If the file does not exist.
     SettingsError
-        If the file is not valid TOML or fails validation; the message names the file.
+        If the file is not UTF-8 text, is not valid TOML or fails validation; the message
+        names the file.
     ProjectEntryExistsError
         If soundscapy ships a circumplex or an angle set of the circumplex's name, in any
         version (the message names the shipped label); if the project registers a

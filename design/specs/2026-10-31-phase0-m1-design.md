@@ -22,7 +22,9 @@ narwhals and polars are dropped for pandas only, and FR-8.3 and FR-12.1 get thei
 any passage it names that is not marked. The spec defects found while planning S4
 (`design/plans/2026-11-28-m1-s4-workspace.md`), as the build refined them, were applied on
 2026-11-28, marked "Amended at S4 plan review" where they land: §6.3.4, §6.3.10, §6.5,
-§6.5.1, §6.10, §6.16, §6.18, §6.19 and §9 (S4). The draft number is unchanged by those.
+§6.5.1, §6.10, §6.16, §6.18, §6.19 and §9 (S4). The draft number is unchanged by those. The
+S4 re-check of 2026-11-30 amended §6.3.10 and §6.18, marked "Amended at the S4 re-check"; the
+draft number is unchanged.
 
 The sources to cite are in `design/literature/` (its `README.md` lists them):
 Mitchell, Aletta and Kang 2022 (JASA Express Letters), Aletta et al. 2024 (Applied Acoustics) and
@@ -1185,9 +1187,9 @@ which is why the integrity error is `DataIntegrityError` (not `IntegrityError`, 
 
 | Class | Built-in | Raised when |
 |---|---|---|
-| `MappingError` | ValueError | mapping invalid or incomplete; unknown construct key; bad language code |
+| `MappingError` | ValueError | mapping invalid or incomplete; unknown construct key; bad language code; a mapping file that is missing, unreadable, not UTF-8 text or starts with a byte-order mark (names the file, with a hint). Amended at the S4 re-check (applied 2026-11-30) |
 | `CodingError` | ValueError | text matches no missing token, value-map key or number |
-| `EncodingError` | ValueError | decode failure (hint: `encoding="cp1252"`) |
+| `EncodingError` | ValueError | a survey export or context table fails to decode (hint: `encoding="cp1252"`); a TOML file a user edits raises its own class instead (`MappingError`, `SettingsError`). Amended at the S4 re-check (applied 2026-11-30) |
 | `FileFormatError` | ValueError | delimiter cannot be resolved; unknown suffix; multi-sheet workbook without `ReadOptions.sheet` |
 | `ColumnCollisionError` | ValueError | an input column starts with `ssp_`; `attach` or `join_context` would overwrite |
 | `AxesError` | ValueError | a plot function is given an `ax` of the wrong kind (`radar` needs polar axes, §6.15) |
@@ -1197,7 +1199,7 @@ which is why the integrity error is `DataIntegrityError` (not `IntegrityError`, 
 | `UncoveredLanguageError`, `LowConfidenceLanguageError` | ValueError | §6.8.3; the uncovered message names a tier-only language's tier |
 | `FormulationError` | ValueError | `iso2019` on a scale other than 1..5 or with non-nominal angles (`canonical` and `aletta2024` accept any scale and any non-degenerate angles); any formulation given angles whose Σ\|cos θ_i\| or Σ\|sin θ_i\| is below 1e-9 (§6.9.1; amended at S1 plan review, 2026-10-31) |
 | `ProfileConstraintError` | ValueError | §6.3.4 |
-| `SettingsError` | ValueError | a settings file or section fails validation |
+| `SettingsError` | ValueError | a settings file or section fails validation; a settings file that is missing, unreadable, not UTF-8 text or starts with a byte-order mark (names the file, with a hint); a circumplex or angle set file that is not UTF-8 text. Amended at the S4 re-check (applied 2026-11-30) |
 | `DataReferenceError` | LookupError | unknown circumplex, angle set, profile or dataset version |
 | `SmallSampleError` | ValueError | §6.12, §6.15 |
 | `DensityEstimationError` | ValueError | collinear or identical points |
@@ -2378,7 +2380,10 @@ differs, this wins.
   (`DataIntegrityError` naming the file and both hashes), then re-reads it with the recorded
   read options under `mapping.toml` and `settings.toml` as they now stand. An unknown name
   raises `DataReferenceError` listing the datasets. The survey carries its project context
-  (§6.5).
+  (§6.5). Amended at the S4 re-check (applied 2026-11-30): both files are edited by hand, so
+  one that is missing or not UTF-8 text raises `MappingError` or `SettingsError` naming the
+  file, with a hint (how to write the file, or to re-save it as UTF-8), never a bare `OSError` or
+  `UnicodeDecodeError`.
 - `register_angle_set(project, path)` and, beside it, `register_circumplex(project, path)`
   validate the file (`read_angle_set`, `read_circumplex`), copy it byte for byte to
   `angle_sets/<name>/<version>.toml` or `circumplexes/<name>/<version>.toml` under the name and
