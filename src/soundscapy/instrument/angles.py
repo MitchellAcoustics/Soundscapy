@@ -38,6 +38,7 @@ __all__ = [
     "angle_set",
     "angle_set_pin",
     "read_angle_set",
+    "shipped_angle_sets",
 ]
 
 EQUAL: Final = "equal"
@@ -217,7 +218,18 @@ class AngleSetRef(FrozenModel):
 
 
 def _shipped_labels() -> list[str]:
-    return [versioned_label(name, version) for name, version in _data.shipped(_DATA_PREFIX)]
+    return [versioned_label(name, version) for name, version in shipped_angle_sets()]
+
+
+def shipped_angle_sets() -> tuple[tuple[str, str], ...]:
+    """List the angle sets soundscapy ships.
+
+    Returns
+    -------
+    tuple of (str, str)
+        Sorted ``(name, version)`` pairs, such as ``("satp", "1.5")``.
+    """
+    return _data.shipped(_DATA_PREFIX)
 
 
 def angle_set_pin(name: str, version: str) -> str:
@@ -274,7 +286,7 @@ def angle_set(name: str, version: str) -> AngleSet:
     ``aletta-2024@1`` is Table 4 of [@aletta2024soundscape]; ``satp@1.5`` is Tables 4.7 and
     4.8 of [@mitchell2026translation].
     """
-    if (name, version) not in _data.shipped(_DATA_PREFIX):
+    if (name, version) not in shipped_angle_sets():
         msg = f"no angle set {name!r} version {version!r}; shipped: {_shipped_labels()}"
         raise DataReferenceError(msg)
     relpath = _data.relpath(_DATA_PREFIX, name, version)
@@ -303,7 +315,7 @@ def read_angle_set(path: str | os.PathLike[str]) -> AngleSet:
         keeps pydantic's field paths.
     """
     text = read_user_file(path, what="angle set file", error=DataReferenceError)
-    return from_toml(AngleSet, text, context=f"angle set {os.fspath(path)}")
+    return from_toml(AngleSet, text, context=f"angle set {os.fspath(path)!r}")
 
 
 def _parse_ref(value: object, *, allow_equal: bool) -> object:

@@ -34,6 +34,8 @@ _ERRORS = [
     ("DownloadError", OSError),
     ("ProjectFormatError", ValueError),
     ("RunExistsError", FileExistsError),
+    ("ProjectEntryExistsError", FileExistsError),
+    ("OutputFileExistsError", FileExistsError),
     ("OutputFileLockedError", PermissionError),
 ]
 

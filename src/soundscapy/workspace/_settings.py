@@ -55,7 +55,8 @@ def save_settings(
     Parameters
     ----------
     path : str or os.PathLike
-        Where to write; an existing file is overwritten.
+        Where to write, as UTF-8 with LF line ends on every platform; an existing file is
+        overwritten.
     extends : str
         ``"id@version"`` or a bare id, written as ``id@version`` of the latest version.
     overrides : mapping
@@ -87,4 +88,5 @@ def save_settings(
             model, header, section, sections.get(section, {}), [table], context=context
         )
     document: dict[str, Any] = {EXTENDS: header.label, **nested}
-    Path(path).write_text(tomlkit.dumps(document), encoding="utf-8")
+    # LF on every platform, so the file's bytes do not depend on where it was written.
+    Path(path).write_text(tomlkit.dumps(document), encoding="utf-8", newline="\n")

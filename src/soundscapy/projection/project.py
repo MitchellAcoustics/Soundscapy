@@ -30,15 +30,8 @@ from soundscapy.errors import (
     _plural,
     _shown,
 )
-from soundscapy.instrument import circumplex
-from soundscapy.instrument.angles import (
-    EQUAL,
-    AngleSelection,
-    AngleSet,
-    AngleSetRef,
-    angle_set,
-    angle_set_pin,
-)
+from soundscapy.instrument.angles import EQUAL, AngleSelection, AngleSet, AngleSetRef
+from soundscapy.instrument.lookup import find_angle_set
 from soundscapy.profiles import resolve_settings
 from soundscapy.projection._angles import LanguageOutcome, ResolvedAngles, resolve_angles
 from soundscapy.projection.formulas import _FORMULATIONS, Formulation, project_scores
@@ -50,6 +43,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
 
     from soundscapy.instrument.angles import Policy
+    from soundscapy.instrument.lookup import Instruments
     from soundscapy.survey.read import Survey
 
 __all__ = ["ProjectionSettings", "project"]
@@ -145,15 +139,30 @@ def _passed_sets(angle_sets: Sequence[AngleSet] | _Unset) -> dict[str, AngleSet]
     return passed
 
 
-def _named_sets(selection: AngleSelection, passed: Mapping[str, AngleSet]) -> dict[str, AngleSet]:
-    """Every set the selection names: a passed set first, else the shipped one."""
-    refs = [ref for _, ref in selection.per_language]
+def _named_sets(
+    selection: AngleSelection, passed: Mapping[str, AngleSet], instruments: Instruments | None
+) -> tuple[dict[str, AngleSet], dict[str, dict[str, Any]]]:
+    """Every set the selection names, by label, and the ``data_refs`` entry of each.
+
+    A passed set wins and is recorded in full; then a registered set, recorded by its file's
+    hash; else the shipped one, recorded by its pin.
+    """
+    names = [ref for _, ref in selection.per_language]
     if isinstance(selection.default, AngleSetRef):
-        refs.append(selection.default)
-    return {
-        ref.label: passed.get(ref.label) or angle_set(ref.name, ref.version)
-        for ref in dict.fromkeys(refs)
-    }
+        names.append(selection.default)
+    sets: dict[str, AngleSet] = {}
+    refs: dict[str, dict[str, Any]] = {}
+    for ref in dict.fromkeys(names):
+        if ref.label in passed:
+            found = passed[ref.label]
+            record: dict[str, Any] = {"hash": hash_json(found), "content": dump_json(found)}
+        else:
+            found, digest = find_angle_set(ref.name, ref.version, instruments)
+            record = {"hash": digest}
+        sets[ref.label] = found
+        identity = {"kind": "angle_set", "name": found.name, "version": found.version}
+        refs[ref.label] = identity | record
+    return sets, refs
 
 
 def _check_language_mapped(survey: Survey, sets: Mapping[str, AngleSet]) -> None:
@@ -259,9 +268,13 @@ def _raise_for_errors(resolved: ResolvedAngles) -> None:
 
 
 def _warn(resolved: ResolvedAngles) -> None:
-    """One warning per category, after the result exists; ``stacklevel`` is ``project``'s caller."""
+    """One warning per category, after the result exists.
+
+    ``stacklevel`` skips ``_warn``, ``_project`` and the public function that called
+    ``_project``, so the warning points at the user's call of ``project()``.
+    """
     for msg, category in _messages(resolved, _WARNINGS):
-        warnings.warn(msg, category, stacklevel=3)
+        warnings.warn(msg, category, stacklevel=4)
 
 
 def _status_after(status: Status, resolved: ResolvedAngles) -> Status:
@@ -272,25 +285,6 @@ def _status_after(status: Status, resolved: ResolvedAngles) -> Status:
     return status.with_flag(
         resolved.uncovered_equal | resolved.low_equal, Flag.EQUAL_ANGLES_FALLBACK
     )
-
-
-def _set_refs(
-    labels: Sequence[str], sets: Mapping[str, AngleSet], passed: Mapping[str, AngleSet]
-) -> list[dict[str, Any]]:
-    """One ``data_refs`` entry per set used: a shipped set by its pin, a passed one in full."""
-    refs: list[dict[str, Any]] = []
-    for label in labels:
-        if label == EQUAL:
-            continue
-        used = sets[label]
-        ref: dict[str, Any] = {"kind": "angle_set", "name": used.name, "version": used.version}
-        if label in passed:
-            ref["hash"] = hash_json(used)
-            ref["content"] = dump_json(used)
-        else:
-            ref["hash"] = angle_set_pin(used.name, used.version)
-        refs.append(ref)
-    return refs
 
 
 def _carried_columns(survey: Survey, carry: Sequence[str] | _Unset, taken: set[str]) -> list[str]:
@@ -336,7 +330,8 @@ def project(
 
     Only included responses are projected; excluded ones get NaN coordinates and an
     empty ``ssp_angle_set`` label. The scale is the mapping's declared attribute scale,
-    never the data's range. The survey is unchanged.
+    never the data's range, and the circumplex is the one the survey was read under,
+    ``survey.circumplex``. The survey is unchanged.
 
     Each response's angles come from its language and the angle selection: the set
     ``per_language`` names for the language, else ``default``. ``"equal"`` uses the
@@ -365,6 +360,14 @@ def project(
     field that differs from the profile's section) and, when an explicit ``profile``
     replaced the survey's, ``provenance["profile_inherited"]``.
 
+    A survey read inside a project carries that project's ``settings.toml`` and registered
+    angle sets (``survey.project_context``), and they apply here as they do when the
+    projection runs inside the project: the ``[projection]`` section of ``settings.toml``
+    ranks just above the profile's section and below a ``settings`` file's, its
+    ``extends`` is the base only when nothing above names one, and a named set is looked
+    up among ``angle_sets``, then the registered sets, then the shipped ones. A survey
+    read outside a project carries none.
+
     After the id-role labels come the carried columns, one text label each: the mapping's
     ``carry`` entries in order, then ``carry=`` entries not already among them. A carried
     cell is the file's text verbatim, ``""`` where blank; it is never parsed, and carrying
@@ -388,8 +391,8 @@ def project(
         The same for a low-tier language that has angles; left unset, the profile's
         (``"error"`` in every shipped profile).
     angle_sets : sequence of AngleSet, optional
-        Sets to resolve names against before the shipped ones; a passed set shadows a
-        shipped set of the same ``name@version`` for this call, and its full table is
+        Sets to resolve names against before the registered and the shipped ones; a passed
+        set shadows a set of the same ``name@version`` for this call, and its full table is
         recorded in the provenance so the result does not depend on a file.
     settings : ProjectionSettings, mapping, str or os.PathLike, optional
         Every projection setting at once, or the path of a settings file (``extends`` plus
@@ -407,8 +410,9 @@ def project(
         One row per survey response, in the survey's order, with the settings used and
         the provenance envelope. ``provenance["data_refs"]`` holds the survey's refs, then
         one entry per angle set a response used: a shipped set as its name, version and
-        pinned hash, a passed set with its full table under ``content`` and its content
-        hash. ``origin[0].angle_sets`` lists the distinct labels of the included rows.
+        pinned hash, a registered set as its name, version and file hash, a passed set with
+        its full table under ``content`` and its content hash. ``origin[0].angle_sets``
+        lists the distinct labels of the included rows.
 
     Raises
     ------
@@ -418,9 +422,9 @@ def project(
         one label twice.
     DataReferenceError
         If ``profile`` names no shipped profile (the message lists the shipped ones); or if
-        a named set is neither passed nor shipped, or is for another circumplex or
-        circumplex version than the survey's, or has another number of angles than the
-        circumplex has positions.
+        a named set is neither passed, registered nor shipped, or is for another
+        circumplex or circumplex version than the survey's, or has another number of
+        angles than the circumplex has positions.
     ProfileConstraintError
         If a field the profile locks resolved to another value than the profile's; the
         message names the field and suggests ``profile="sal-2026"``.
@@ -455,6 +459,43 @@ def project(
     tiers, and the rule that a language without validated angles is not projected with
     another language's: [@mitchell2026translation], chapter 4.
     """
+    return _project(
+        survey,
+        formulation=formulation,
+        angles=angles,
+        on_uncovered=on_uncovered,
+        on_low_confidence=on_low_confidence,
+        angle_sets=angle_sets,
+        settings=settings,
+        carry=carry,
+        profile=profile,
+    )
+
+
+def _project(
+    survey: Survey,
+    *,
+    dataset: str | None = None,
+    formulation: Formulation | _Unset = _UNSET,
+    angles: AngleSetRef | AngleSelection | str | _Unset = _UNSET,
+    on_uncovered: Policy | _Unset = _UNSET,
+    on_low_confidence: Policy | _Unset = _UNSET,
+    angle_sets: Sequence[AngleSet] | _Unset = _UNSET,
+    settings: ProjectionSettings | Mapping[str, object] | str | os.PathLike[str] | _Unset = _UNSET,
+    carry: Sequence[str] | _Unset = _UNSET,
+    profile: str | _Unset = _UNSET,
+) -> Coordinates:
+    """Project a survey as ``project()`` does, with the circumplex the survey carries.
+
+    The keywords are ``project()``'s. The settings resolve under the profile the survey
+    records and the ``settings.toml`` pair of the survey's project context, the layer
+    ``resolve_settings`` ranks just above the profile's section; a named set resolves among
+    ``angle_sets``, then the context's instruments, then the shipped sets. ``dataset`` is
+    the origin segment's dataset name, the survey's source name when left out.
+    """
+    context = survey.project_context
+    if dataset is None:
+        dataset = survey.source.name
     # A survey built from a record without a profile (an earlier version's) inherits none.
     inherited: Any = survey.provenance.get("profile")
     resolution = resolve_settings(
@@ -464,12 +505,14 @@ def project(
         settings=settings,
         profile=profile,
         inherited=inherited,
+        project=None if context is None else context.settings,
     )
     resolved_settings = resolution.settings
     passed = _passed_sets(angle_sets)
-    sets = _named_sets(resolved_settings.angles, passed)
+    instruments = None if context is None else context.instruments
+    sets, set_refs = _named_sets(resolved_settings.angles, passed, instruments)
     _check_language_mapped(survey, sets)
-    circ = circumplex(survey.mapping.instrument, survey.mapping.instrument_version)
+    circ = survey.circumplex
     resolved = resolve_angles(
         survey.language, survey.status.included, resolved_settings.angles, sets, circ
     )
@@ -506,14 +549,14 @@ def project(
     provenance = envelope(
         operation="project",
         settings=resolved_settings,
-        data_refs=[*survey_refs, *_set_refs(used, sets, passed)],
+        data_refs=[*survey_refs, *(set_refs[label] for label in used if label != EQUAL)],
         profile=resolution.profile.model_dump(),
         overrides=resolution.overrides,
         **carried,
     )
     segment = OriginSegment(
         kind="survey",
-        dataset=survey.source.name,
+        dataset=dataset,
         n=survey.n(),
         input_hash=carried["input_hash"],
         mapping_hash=carried["mapping_hash"],

@@ -19,7 +19,9 @@ classifiers = [
 dependencies = [
     "matplotlib>=3.10.7",
     "numpy>=1.26",
+    "openpyxl>=3.1.3",
     "pandas>=2.2.1",
+    "pyarrow>=16",
     "pydantic>=2.7",
     "seaborn>=0.13.2",
     "tomlkit>=0.13.1",
@@ -89,7 +91,10 @@ convention = "numpy"
 max-args = 10  # keyword-only scientific signatures; the widest in the M1 spec (density) has 8
 
 [tool.ruff.lint.flake8-tidy-imports]
-banned-module-level-imports = ["matplotlib", "seaborn"]  # imported inside plot functions only (spec §6.15)
+# matplotlib and seaborn are imported inside plot functions only (spec §6.15); pyarrow and
+# openpyxl inside the functions that write or read parquet and xlsx, so `import soundscapy`
+# and `project` work without them (spec §6.19).
+banned-module-level-imports = ["matplotlib", "seaborn", "openpyxl", "pyarrow"]
 
 [tool.ruff.lint.flake8-annotations]
 allow-star-arg-any = true  # plot functions forward **kwargs to the matplotlib artist
@@ -186,7 +191,10 @@ name = "Dataframe libraries only in soundscapy._frames"
 type = "forbidden"
 source_modules = ["soundscapy"]
 forbidden_modules = ["pandas", "polars", "pyarrow"]
-ignore_imports = ["soundscapy._frames -> pandas"]  # add a backend here in the commit that first imports it
+ignore_imports = [  # add a backend here in the commit that first imports it
+  "soundscapy._frames -> pandas",
+  "soundscapy._frames -> pyarrow",
+]
 allow_indirect_imports = true
 
 [[tool.importlinter.contracts]]

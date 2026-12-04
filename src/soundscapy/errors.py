@@ -32,9 +32,11 @@ __all__ = [
     "MappingError",
     "MediumConfidenceLanguageWarning",
     "MissingResponseIdError",
+    "OutputFileExistsError",
     "OutputFileLockedError",
     "PointsOutsideGridWarning",
     "ProfileConstraintError",
+    "ProjectEntryExistsError",
     "ProjectFormatError",
     "RunExistsError",
     "ScaleViolationError",
@@ -199,6 +201,18 @@ class ProjectFormatError(SoundscapyError, ValueError):
 
 class RunExistsError(SoundscapyError, FileExistsError):
     """A run is saved to a location that already holds one and overwriting was not requested."""
+
+
+class ProjectEntryExistsError(SoundscapyError, FileExistsError):
+    """A project already holds the entry being added.
+
+    The entry is a dataset name, a context table's level or a registered angle set or
+    circumplex label.
+    """
+
+
+class OutputFileExistsError(SoundscapyError, FileExistsError):
+    """An export target already exists and overwriting was not requested."""
 
 
 class OutputFileLockedError(SoundscapyError, PermissionError):

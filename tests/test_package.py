@@ -59,11 +59,12 @@ S3_NAMES = frozenset(
         "save_settings", "set_log_level", "show_versions", "workspace", "write_mapping",
     }
 )  # fmt: skip
+S4_NAMES = S3_NAMES | {"Table", "export", "join_context"}
 
 
-def test_all_is_the_s3_surface():
-    assert len(soundscapy.__all__) == len(S3_NAMES) == 28
-    assert set(soundscapy.__all__) == S3_NAMES
+def test_all_is_the_s4_surface():
+    assert len(soundscapy.__all__) == len(S4_NAMES) == 31
+    assert set(soundscapy.__all__) == S4_NAMES
     assert soundscapy.__all__ == sorted(soundscapy.__all__)
 
 

@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Final, TypeAlias
 
 import pydantic
 
-from soundscapy.errors import HashSchemeError
+from soundscapy.errors import DataIntegrityError, HashSchemeError
 
 if TYPE_CHECKING:
     import os
@@ -32,6 +32,7 @@ __all__ = [
     "OPTIONAL_KEYS",
     "JSONValue",
     "canonical_json",
+    "check_digest",
     "check_hash",
     "envelope",
     "hash_bytes",
@@ -220,6 +221,39 @@ def check_hash(value: str) -> str:
         msg = f"hash {value!r} does not hold 64 lowercase hex digits"
         raise HashSchemeError(msg)
     return digest
+
+
+def check_digest(
+    actual: str, expected: str, *, what: str, source: str = "", hint: str = ""
+) -> None:
+    """Raise ``DataIntegrityError`` if a hash is not the one recorded for the same bytes.
+
+    Parameters
+    ----------
+    actual : str
+        The ``h1`` hash of the bytes as they now are.
+    expected : str
+        The ``h1`` hash recorded for them.
+    what : str
+        What was hashed, naming it, such as ``"data file 'angle_sets/satp/1.5.toml'"``; it
+        starts the message.
+    source : str, optional
+        What records ``expected``, such as ``"the manifest"``; when given, the message ends
+        ``", which <source> records"``.
+    hint : str, optional
+        What to try next, carried by the error.
+
+    Raises
+    ------
+    DataIntegrityError
+        If ``actual`` is not ``expected``; the message is ``"<what> has hash <actual>,
+        expected <expected>"``.
+    """
+    if actual != expected:
+        msg = f"{what} has hash {actual}, expected {expected}"
+        if source:
+            msg += f", which {source} records"
+        raise DataIntegrityError(msg, hint=hint)
 
 
 def _library_versions(extra_libraries: Sequence[str]) -> dict[str, str]:

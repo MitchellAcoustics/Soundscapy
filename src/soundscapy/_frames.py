@@ -1,10 +1,12 @@
-"""The frame boundary: the only module that touches pandas.
+"""The frame boundary: the only module that touches pandas and pyarrow.
 
 pandas is the only frame library soundscapy accepts or returns (plan §4.10). A user's frame
 enters through ``require_frame()``, which refuses anything else; columns leave as read-only
 numpy arrays through ``columns_float()`` and ``column_text()``, and frames are built by
 ``with_columns()`` and ``new_frame()``. The column rules here decide what counts as a number,
-a boolean or text, and so decide ``frame_hash``.
+a boolean or text, and so decide ``frame_hash``. ``column_kinds()`` names each column's saved
+kind, ``write_parquet()`` and ``read_parquet()`` save a frame with those kinds and restore them
+in the reader's own pandas; pyarrow is imported only inside the two.
 """
 
 from __future__ import annotations
@@ -16,12 +18,19 @@ import struct
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Annotated, Any, Final, Literal
 
 import numpy as np
 import pandas as pd
-from pandas.api.types import is_bool_dtype, is_float_dtype, is_integer_dtype
+from pandas.api.types import (
+    is_bool_dtype,
+    is_float_dtype,
+    is_integer_dtype,
+    is_string_dtype,
+)
+from pydantic import Field, StrictBool, StrictStr
 
+from soundscapy._model import FrozenModel
 from soundscapy.errors import (
     CodingError,
     ColumnCollisionError,
@@ -32,23 +41,37 @@ from soundscapy.errors import (
 from soundscapy.provenance import canonical_json, hash_bytes
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
 
+    import pyarrow as pa
     from numpy.typing import ArrayLike, DTypeLike, NDArray
 
 __all__ = [
+    "NUMPY_KINDS",
+    "CategoryColumn",
+    "ColumnKind",
+    "DatetimeColumn",
+    "PlainColumn",
     "TextTable",
+    "array_kind",
     "bool_mask",
+    "check_new_columns",
+    "column_kinds",
     "column_text",
+    "column_values",
     "columns_float",
     "float_column",
     "frame_hash",
+    "gather_rows",
     "new_frame",
+    "numpy_column",
+    "read_parquet",
     "read_text_table",
     "readonly_copy",
     "require_frame",
     "take_rows",
     "with_columns",
+    "write_parquet",
 ]
 
 _CONVERT_MESSAGE: Final = "only pandas DataFrames are accepted; convert with .to_pandas() first"
@@ -115,7 +138,7 @@ def require_frame(obj: object) -> pd.DataFrame:
     return obj
 
 
-def _column(frame: pd.DataFrame, name: str) -> pd.Series:
+def _column(frame: pd.DataFrame, name: Hashable) -> pd.Series:
     """Return a column, raising a soundscapy error when it is missing."""
     if name not in frame.columns:
         msg = f"column {name!r} is not in the frame; it has {list(frame.columns)}"
@@ -214,13 +237,51 @@ def _value_text(value: object) -> str:
     return str(value)
 
 
-def _texts(series: pd.Series) -> list[str | None]:
-    """Return each value's text, with ``None`` for a null."""
+def _values(series: pd.Series) -> list[object | None]:
+    """Return each value in its Python form, with ``None`` for a null."""
     null = series.isna().to_list()
     return [
-        None if is_null else _value_text(value)
-        for value, is_null in zip(series.to_list(), null, strict=True)
+        None if is_null else value for value, is_null in zip(series.to_list(), null, strict=True)
     ]
+
+
+def _objects(series: pd.Series) -> NDArray[np.object_]:
+    """Return a column as a new object array of its own values, with ``None`` for a null.
+
+    For a column of ``str`` and nulls, these are the texts ``_texts()`` gives, found at once.
+    """
+    out = series.to_numpy(dtype=object, copy=True)
+    out[series.isna().to_numpy(dtype=np.bool_)] = None
+    return out
+
+
+def column_values(frame: pd.DataFrame, name: Hashable) -> list[object | None]:
+    """Read one column as Python values.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        A frame from ``require_frame()`` or read by soundscapy.
+    name : hashable
+        The column's name, as the frame holds it; it need not be text.
+
+    Returns
+    -------
+    list
+        One value per row, each in the Python form ``Series.to_list()`` gives it, with
+        ``None`` for every null (``None``, NaN, ``pd.NA`` or ``NaT``).
+
+    Raises
+    ------
+    MappingError
+        If the column is not in the frame.
+    """
+    return _values(_column(frame, name))
+
+
+def _texts(series: pd.Series) -> list[str | None]:
+    """Return each value's text, with ``None`` for a null."""
+    return [None if value is None else _value_text(value) for value in _values(series)]
 
 
 def column_text(frame: pd.DataFrame, name: str) -> NDArray[np.object_]:
@@ -313,10 +374,7 @@ def with_columns(
     """
     frame = require_frame(frame)
     n_rows = len(frame)
-    clashes = [name for name in columns if name in frame.columns]
-    if clashes:
-        msg = f"columns {clashes} are already in the frame; rename or drop them first"
-        raise ColumnCollisionError(msg)
+    check_new_columns(frame, columns)
     sized = {f"column {name!r}": values for name, values in columns.items()}
     if valid is not None:
         sized["valid"] = valid
@@ -326,6 +384,72 @@ def with_columns(
             raise ValueError(msg)
     added = {name: _added_column(values, valid, frame.index) for name, values in columns.items()}
     return frame.assign(**added)
+
+
+def check_new_columns(frame: pd.DataFrame, names: Iterable[str]) -> None:
+    """Refuse to add a column whose name is already in a frame.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        The frame the columns would be added to.
+    names : iterable of str
+        The names of the columns to add.
+
+    Raises
+    ------
+    ColumnCollisionError
+        If any of ``names`` is already a column of ``frame``; the message lists them.
+    """
+    clashes = [name for name in names if name in frame.columns]
+    if clashes:
+        msg = f"columns {clashes} are already in the frame; rename or drop them first"
+        raise ColumnCollisionError(msg)
+
+
+def gather_rows(
+    frame: pd.DataFrame, rows: NDArray[np.intp], *, one_null: bool = False
+) -> pd.DataFrame:
+    """Return the rows of a frame at the given positions, a null row for each ``-1``.
+
+    The frame's numpy boolean and integer columns come out as pandas' nullable
+    ``"boolean"`` and ``"Int64"`` dtypes, whether or not any row is null, so their dtype
+    does not depend on the data: gathering a null row would otherwise turn a numpy boolean
+    column into object (``True``, ``False`` and NaN), which ``write_parquet()`` refuses,
+    and an integer column into float64, which cannot hold every integer exactly. Every
+    other column keeps its dtype, with NaN in a float64 column.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        The frame; it is not changed, and its index is ignored.
+    rows : numpy.ndarray of intp
+        For each output row, the position of the frame row it takes, or ``-1`` for a null
+        row; a position may repeat.
+    one_null : bool, optional
+        Whether every null of an object column becomes ``None``; false by default. On
+        pandas 2.2 a text column is of object dtype, and a null row holds NaN beside any
+        ``None`` of the frame's own. Parquet stores one null, read back as ``None``, so with
+        ``one_null`` the gathered frame holds that one null too, and equals itself saved
+        and read back.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A new frame with one row per entry of ``rows`` and a ``RangeIndex``.
+    """
+    nullable = {
+        name: "boolean" if dtype.kind == "b" else "Int64"
+        for name, dtype in frame.dtypes.items()
+        if isinstance(dtype, np.dtype) and dtype.kind in "biu"
+    }
+    # -1 is not a label of the fresh RangeIndex, so reindexing gives a null row.
+    out = frame.astype(nullable).reset_index(drop=True).reindex(rows)
+    if one_null:
+        for name, dtype in out.dtypes.items():
+            if isinstance(dtype, np.dtype) and dtype.kind == "O":
+                out[name] = out[name].where(out[name].notna(), None)
+    return out.reset_index(drop=True)
 
 
 def bool_mask(mask: ArrayLike, n: int) -> NDArray[np.bool_]:
@@ -499,10 +623,435 @@ def _is_blank(record: Sequence[str]) -> bool:
     return all(not cell.strip() for cell in record)
 
 
+# --- Parquet with column kinds ------------------------------------------------------------------
+# A parquet file does not bring text and datetime dtypes back the same way on pandas 2.2 and
+# pandas 3, so each saved column records its kind, and the reader rebuilds the column from the
+# kind in its own pandas. A kind names one dtype per sort of value; ``str(dtype)`` would not do,
+# because it differs between pandas versions.
+
+PlainKind = Literal["float64", "Int64", "boolean", "text"]
+"""The kinds of ``PlainColumn``."""
+
+
+class PlainColumn(FrozenModel):
+    """A saved column whose kind alone says how to read it back.
+
+    Attributes
+    ----------
+    name : str
+        The column's name.
+    kind : {"float64", "Int64", "boolean", "text"}
+        ``"float64"``: any float column, read back as numpy ``float64`` with NaN for a null.
+        ``"Int64"``: any integer column, numpy or nullable, read back as pandas ``Int64``.
+        ``"boolean"``: a numpy or nullable boolean column, read back as pandas ``boolean``.
+        ``"text"``: a column of ``str`` values, of object or a pandas string dtype, read back
+        in the reader's pandas' own text dtype (object on pandas 2.2, ``str`` on pandas 3),
+        nulls kept as nulls.
+    """
+
+    name: StrictStr
+    kind: PlainKind
+
+
+class CategoryColumn(FrozenModel):
+    """A saved categorical column of text categories.
+
+    Attributes
+    ----------
+    name : str
+        The column's name.
+    kind : {"category"}
+        The tag of this kind.
+    categories : tuple of str
+        Every category, in order, including any no row uses.
+    ordered : bool
+        Whether the categories are ordered.
+    """
+
+    name: StrictStr
+    kind: Literal["category"]
+    categories: tuple[StrictStr, ...]
+    ordered: StrictBool
+
+
+class DatetimeColumn(FrozenModel):
+    """A saved datetime column.
+
+    Attributes
+    ----------
+    name : str
+        The column's name.
+    kind : {"datetime64"}
+        The tag of this kind.
+    unit : {"s", "ms", "us", "ns"}
+        The resolution of the column's dtype.
+    zone : str
+        The time zone, for example ``"Europe/London"`` or ``"UTC"``; ``""`` for a column
+        without one.
+    """
+
+    name: StrictStr
+    kind: Literal["datetime64"]
+    unit: Literal["s", "ms", "us", "ns"]
+    zone: StrictStr
+
+
+ColumnKind = Annotated[PlainColumn | CategoryColumn | DatetimeColumn, Field(discriminator="kind")]
+"""A saved column's name and kind, told apart by ``kind`` when read from a file."""
+
+_DTYPE_KINDS: Final = frozenset({"float64", "Int64", "boolean"})
+"""The kinds whose name is also the pandas dtype a column of that kind is written in."""
+NUMPY_KINDS: Final = frozenset({"boolean", "float64", "text"})
+"""The kinds of a bool, float64 or text numpy array, which ``numpy_column`` reads back as it was."""
+_DAMAGED_HINT: Final = "the file was changed or damaged after it was written; write it again"
+
+
+def _holds_text(series: pd.Series) -> bool:
+    """Whether every non-null value of a column is a ``str``."""
+    if isinstance(series.dtype, pd.StringDtype):
+        return True
+    # pandas' own scan answers at once for the usual columns; "mixed" is not a refusal,
+    # since it is also the answer for str beside NaT, which counts as a null here.
+    if pd.api.types.infer_dtype(series, skipna=True) in {"string", "empty"}:
+        return True
+    return all(isinstance(value, str) for value in series.dropna().to_list())
+
+
+def _plain_kind(series: pd.Series) -> PlainKind | None:
+    """Return the plain kind of a column, or ``None`` if it has none."""
+    dtype = series.dtype
+    if is_bool_dtype(dtype):
+        return "boolean"
+    if is_integer_dtype(dtype):
+        return "Int64"
+    if is_float_dtype(dtype):
+        return "float64"
+    # Object columns of str, both StringDtype storages and pyarrow-backed strings.
+    if is_string_dtype(dtype) and _holds_text(series):
+        return "text"
+    return None
+
+
+def _zone_reads_back(dtype: pd.DatetimeTZDtype) -> bool:
+    """Whether the text of a dtype's time zone names that zone again in this pandas."""
+    try:
+        return pd.DatetimeTZDtype(unit=dtype.unit, tz=str(dtype.tz)) == dtype
+    except (KeyError, ValueError):  # pytz and zoneinfo's errors for a zone they do not know
+        return False
+
+
+def _column_kind(name: object, series: pd.Series) -> ColumnKind:
+    """Return the kind of one column, or raise ``TypeError`` if no kind describes it."""
+    if not isinstance(name, str):
+        msg = f"column name {name!r} is not text; a saved table's column names must be text"
+        raise TypeError(msg)
+    dtype = series.dtype
+    if isinstance(dtype, pd.CategoricalDtype):
+        categories = dtype.categories.to_list()
+        if all(isinstance(category, str) for category in categories):
+            return CategoryColumn(
+                name=name,
+                kind="category",
+                categories=tuple(categories),
+                ordered=bool(dtype.ordered),
+            )
+    elif isinstance(dtype, pd.DatetimeTZDtype):
+        if _zone_reads_back(dtype):
+            return DatetimeColumn(
+                name=name, kind="datetime64", unit=series.dt.unit, zone=str(dtype.tz)
+            )
+    elif isinstance(dtype, np.dtype) and dtype.kind == "M":  # numpy datetime64, no zone
+        return DatetimeColumn(name=name, kind="datetime64", unit=series.dt.unit, zone="")
+    else:
+        kind = _plain_kind(series)
+        if kind is not None:
+            return PlainColumn(name=name, kind=kind)
+    msg = (
+        f"column {name!r} holds {dtype} values, which no saved column kind describes; "
+        "a saved column holds numbers, booleans, text, text categories or datetimes, "
+        "naive or in a time zone pandas can look up by name"
+    )
+    raise TypeError(msg)
+
+
+def column_kinds(frame: pd.DataFrame) -> tuple[ColumnKind, ...]:
+    """Return the kind ``write_parquet`` saves each column of a frame as.
+
+    For example a numpy or nullable boolean column is ``"boolean"``, any float column
+    ``"float64"``, any integer column ``"Int64"`` and a column of ``str`` ``"text"``. Only a
+    column built from a numpy array whose kind is one of ``NUMPY_KINDS`` reads back as that
+    array (see ``numpy_column``).
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        The frame; it is not changed.
+
+    Returns
+    -------
+    tuple of PlainColumn, CategoryColumn or DatetimeColumn
+        One kind per column, in column order; ``write_parquet`` and ``read_parquet`` take
+        them.
+
+    Raises
+    ------
+    TypeError
+        If ``frame`` is not a pandas ``DataFrame``, a column name is not text, or a column
+        is of a dtype no kind describes: for example timedelta, period, an object column
+        holding anything but ``str``, categories that are not text, or a time zone whose
+        name pandas cannot look up again.
+    ColumnCollisionError
+        If two columns share a name.
+    """
+    frame = require_frame(frame)
+    return tuple(_column_kind(name, frame[name]) for name in frame.columns)
+
+
+def write_parquet(
+    frame: pd.DataFrame,
+    path: str | os.PathLike[str],
+    kinds: Sequence[ColumnKind] | None = None,
+) -> tuple[ColumnKind, ...]:
+    """Write a frame to a parquet file and return each column's kind.
+
+    Every column's kind is decided before anything is written. Numeric and boolean columns
+    are written in the dtype their kind reads back as, so a numpy integer column comes back
+    as ``Int64`` and a numpy boolean column as ``boolean``; ``frame_hash`` does not change.
+    The index is not written: the frame read back has a ``RangeIndex``.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        The frame to write; it is not changed.
+    path : str or os.PathLike
+        The file to write; an existing file is replaced.
+    kinds : sequence of PlainColumn, CategoryColumn or DatetimeColumn, optional
+        The kinds ``column_kinds(frame)`` returned, when the caller already holds them;
+        left out, they are decided here.
+
+    Returns
+    -------
+    tuple of PlainColumn, CategoryColumn or DatetimeColumn
+        One kind per column, in column order; ``read_parquet`` needs them.
+
+    Raises
+    ------
+    TypeError, ColumnCollisionError
+        As ``column_kinds`` raises them, when ``kinds`` is left out.
+    """
+    columns = column_kinds(frame) if kinds is None else tuple(kinds)
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    written = frame.astype(
+        {column.name: column.kind for column in columns if column.kind in _DTYPE_KINDS}
+    )
+    table = pa.Table.from_pandas(written, preserve_index=False)
+    # A file object, not a path string: pyarrow reads "a:b.parquet" as a URI, and the
+    # handle is closed before returning, which a later replace on Windows needs.
+    with Path(path).open("wb") as sink:
+        pq.write_table(table, sink)
+    return columns
+
+
+def array_kind(name: str, values: NDArray[Any]) -> ColumnKind:
+    """Return the kind ``write_parquet`` saves a numpy array as, put in a frame by ``new_frame``.
+
+    For example a bool array is ``"boolean"``, a float array ``"float64"`` and an object
+    array of ``str`` ``"text"``, the three kinds that read back as the array they were
+    (see ``numpy_column``); an integer array is ``"Int64"`` and a datetime64 array
+    ``"datetime64"``.
+
+    Parameters
+    ----------
+    name : str
+        The column's name.
+    values : numpy.ndarray
+        The column's values.
+
+    Returns
+    -------
+    PlainColumn, CategoryColumn or DatetimeColumn
+        The kind ``write_parquet`` returns for the column.
+
+    Raises
+    ------
+    TypeError
+        If no saved column kind describes the array, as ``write_parquet`` raises it.
+    """
+    return _column_kind(name, new_frame({name: values})[name])
+
+
+def _restored(column: pa.ChunkedArray, kind: ColumnKind) -> ArrayLike:
+    """Rebuild one column from its parquet values and its kind."""
+    import pyarrow as pa
+
+    # Text and categories are built from Python values: a value damaged into bytes that are
+    # not UTF-8 then fails to decode (UnicodeDecodeError), which read_parquet reports as a
+    # damaged file.
+    if isinstance(kind, CategoryColumn):
+        return pd.Categorical(
+            column.to_pylist(), categories=list(kind.categories), ordered=kind.ordered
+        )
+    if isinstance(kind, DatetimeColumn):
+        # Only timestamps carry a unit and a zone to convert from; anything else would be
+        # guessed at. Integers would be read in the kind's unit (epoch nanoseconds read as
+        # microseconds land in the year 52386, which frame_hash cannot take) and text
+        # parsed as dates.
+        if not (pa.types.is_timestamp(column.type) or pa.types.is_null(column.type)):
+            msg = f"column {kind.name!r} holds {column.type} values, not timestamps"
+            raise TypeError(msg)
+        dtype = (
+            pd.DatetimeTZDtype(unit=kind.unit, tz=kind.zone)
+            if kind.zone
+            else np.dtype(f"datetime64[{kind.unit}]")
+        )
+        return column.to_pandas().astype(dtype)
+    if kind.kind == "float64":
+        return np.array(column.to_numpy(), dtype=np.float64)
+    if kind.kind == "text":
+        # The dtype this pandas gives a list of str: object on 2.2, str on 3. Built from
+        # Python values, so a null stays a null on 2.2 too, where astype(str) gives "None".
+        return pd.Series(column.to_pylist(), dtype=pd.Series([""]).dtype)
+    # Through pandas' nullable dtypes, never numpy: an integer above 2**53 is not exact in
+    # float64. A column stored in the kind's own arrow type converts at once; one stored in
+    # another (a file another tool rewrote: int32, whole floats, only nulls) value by value.
+    nullable = pd.Int64Dtype() if kind.kind == "Int64" else pd.BooleanDtype()
+    stored = pa.int64() if kind.kind == "Int64" else pa.bool_()
+    if column.type != stored:
+        return pd.array(column.to_pylist(), dtype=nullable)
+    return column.to_pandas(types_mapper={stored: nullable}.get).array
+
+
+def read_parquet(path: str | os.PathLike[str], columns: Sequence[ColumnKind]) -> pd.DataFrame:
+    """Read a parquet file written by ``write_parquet``, restoring each column's kind.
+
+    Parameters
+    ----------
+    path : str or os.PathLike
+        The file to read.
+    columns : sequence of PlainColumn, CategoryColumn or DatetimeColumn
+        The kinds ``write_parquet`` returned for the file, in column order.
+
+    Returns
+    -------
+    pandas.DataFrame
+        A new frame with a ``RangeIndex``, each column in the dtype its kind names in the
+        installed pandas.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``path`` does not exist.
+    FileFormatError
+        If the file is not parquet pyarrow can read, as when it was changed or damaged
+        after it was written; if a column's values cannot be restored as its kind, as when
+        another tool rewrote it in a type the kind does not describe; or if its columns are
+        not those of ``columns``, in that order, or two of them share a name.
+    """
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    names = [column.name for column in columns]
+    # Any failure to read the file or to restore a column from its values means the file
+    # changed after it was written. pyarrow raises ArrowInvalid when it finds no parquet
+    # footer, OSError when it cannot decode the footer it finds, and other ArrowExceptions
+    # as it reads. It writes no page checksums, so a damaged value may read and only fail as
+    # text, when a name or a value is decoded (UnicodeDecodeError, a ValueError). A column
+    # rewritten in a type its kind does not describe fails as numpy and pandas restore it:
+    # text read as float64 or Int64 (ValueError) or as boolean (TypeError), an infinity read
+    # as Int64 (OverflowError), lists read as boolean (IndexError), anything but timestamps
+    # read as datetime64 (TypeError, from _restored). A column name the file repeats fails
+    # as a KeyError when the column is looked up by name, and on pyarrow 16 so does a stored
+    # zone no tz database holds (later pyarrow raises ArrowInvalid). The open stays outside
+    # the try, so a missing file is FileNotFoundError, never a damaged file. Running out of
+    # memory says nothing about the file, so pyarrow's ArrowMemoryError (a MemoryError as
+    # well as an ArrowException) goes to the caller as it was raised.
+    with Path(path).open("rb") as source:  # a file object, as in write_parquet
+        try:
+            # One file's reader, reading and decoding on this thread. pyarrow holds the file
+            # object and each buffer read through it until it is done with them, and one
+            # released on an Arrow worker thread must take the GIL there: an interpreter
+            # that exits first never gives it, and exit hangs waiting for the worker.
+            # read_table's dataset scanner and a threaded read both release them on worker
+            # threads. Pre-buffering (pyarrow 26's default, not 16's) reads the column
+            # chunks through the file on Arrow's I/O pool, whose task can be the last to
+            # drop it, so use_threads=False keeps the decoding here and pre_buffer=False
+            # the reads.
+            table = pq.ParquetFile(source, pre_buffer=False).read(use_threads=False)
+            found = table.column_names
+            if found == names:
+                restored = {
+                    column.name: _restored(table.column(column.name), column) for column in columns
+                }
+        except MemoryError:
+            raise
+        except (
+            pa.ArrowException,
+            OSError,
+            ValueError,
+            TypeError,
+            OverflowError,
+            IndexError,
+            KeyError,
+        ) as err:
+            msg = f"{os.fspath(path)!r} is not a parquet file pyarrow can read: {err}"
+            raise FileFormatError(msg, hint=_DAMAGED_HINT) from err
+    if found != names:
+        msg = f"{os.fspath(path)!r} holds the columns {found}, not {names}"
+        raise FileFormatError(msg)
+    return pd.DataFrame(restored, index=pd.RangeIndex(table.num_rows))
+
+
+def numpy_column(frame: pd.DataFrame, column: ColumnKind) -> NDArray[Any]:
+    """Read a column of a frame ``read_parquet`` returned as the numpy array it was saved from.
+
+    A numpy array of bool, float64 or text is saved as one of three kinds, and reads back
+    as such an array again: ``"boolean"`` as numpy ``bool``, ``"float64"`` as ``float64``
+    with NaN for a null, and ``"text"`` as an object array of Python ``str`` with ``None``
+    for a null.
+
+    Parameters
+    ----------
+    frame : pandas.DataFrame
+        A frame ``read_parquet`` returned.
+    column : PlainColumn, CategoryColumn or DatetimeColumn
+        The column's saved kind, as ``read_parquet`` was given it.
+
+    Returns
+    -------
+    numpy.ndarray
+        A new array with one entry per row.
+
+    Raises
+    ------
+    TypeError
+        If the column is of another kind: ``"Int64"`` (any integer array is saved so, and
+        its own dtype is not recorded), ``"category"`` or ``"datetime64"``. The message
+        names the column and its kind.
+    MappingError
+        If the column is not in the frame.
+    """
+    series = _column(frame, column.name)
+    if column.kind not in NUMPY_KINDS:
+        msg = f"column {column.name!r} was saved as {column.kind!r} values, which do not read "
+        msg += "back as the numpy array they were saved from; only bool, float64 and text "
+        msg += "arrays do"
+        raise TypeError(msg)
+    if column.kind == "boolean":
+        return series.to_numpy(dtype=np.bool_)
+    if column.kind == "float64":
+        return _float_values(series)
+    if isinstance(series.dtype, pd.StringDtype):
+        return _objects(series)  # str and nulls only, so each value is its own text
+    # pandas 2.2 restores text as object values, kept as they were stored.
+    return np.array(_texts(series), dtype=object)
+
+
 def _hash_chunks(frame: pd.DataFrame) -> Iterator[bytes]:
     """Yield the normalised byte stream of a frame (header, then column by column)."""
     dtypes: list[str] = []
-    bodies: list[Iterable[bytes]] = []
+    bodies: list[bytes] = []
     for name in frame.columns:
         series = frame[name]
         if _is_number(series):
@@ -510,18 +1059,20 @@ def _hash_chunks(frame: pd.DataFrame) -> Iterator[bytes]:
             bits = values.view("<u8")
             bits[np.isnan(values)] = _QUIET_NAN
             dtypes.append("float64")
-            bodies.append([bits.tobytes()])
+            bodies.append(bits.tobytes())
         elif is_bool_dtype(series.dtype) and not series.isna().any():
             dtypes.append("bool")
-            bodies.append([series.to_numpy(dtype=bool).astype(np.uint8).tobytes()])
+            bodies.append(series.to_numpy(dtype=bool).astype(np.uint8).tobytes())
         else:
             dtypes.append("string")
-            bodies.append(_text_bytes(_texts(series)))
+            # A StringDtype column holds str and nulls only, so its values are its texts.
+            stored_text = isinstance(series.dtype, pd.StringDtype)
+            texts = _objects(series).tolist() if stored_text else _texts(series)
+            bodies.append(b"".join(_text_bytes(texts)))
     header = {"columns": list(frame.columns), "dtypes": dtypes, "n_rows": len(frame)}
     yield canonical_json(header)
     yield b"\x00"
-    for body in bodies:
-        yield from body
+    yield from bodies
 
 
 def _text_bytes(texts: Iterable[str | None]) -> Iterator[bytes]:

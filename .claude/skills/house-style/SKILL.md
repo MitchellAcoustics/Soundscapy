@@ -84,7 +84,10 @@ convention = "numpy"
 max-args = 10  # keyword-only scientific signatures; the widest in the M1 spec (density) has 8
 
 [tool.ruff.lint.flake8-tidy-imports]
-banned-module-level-imports = ["matplotlib", "seaborn"]  # imported inside plot functions only (spec §6.15)
+# matplotlib and seaborn are imported inside plot functions only (spec §6.15); pyarrow and
+# openpyxl inside the functions that write or read parquet and xlsx, so `import soundscapy`
+# and `project` work without them (spec §6.19).
+banned-module-level-imports = ["matplotlib", "seaborn", "openpyxl", "pyarrow"]
 
 [tool.ruff.lint.flake8-annotations]
 allow-star-arg-any = true  # plot functions forward **kwargs to the matplotlib artist

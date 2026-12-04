@@ -11,7 +11,7 @@ from soundscapy import _data
 from soundscapy._model import COL_INCLUDED
 from soundscapy.instrument.angles import AngleSelection, AngleSetRef
 from soundscapy.projection.project import ProjectionSettings, project
-from soundscapy.survey.read import ImportSettings, read_survey
+from soundscapy.survey.read import ImportSettings, read_survey, resolve_import_settings
 from tests._helpers import flag_mask, medium_warning, projection_settings, write_text
 
 FIXTURES = Path(__file__).parent / "projection" / "fixtures"
@@ -155,6 +155,18 @@ def test_settings_file_extends_replaces_the_inherited_profile_and_records_it(tmp
     assert coords.provenance["profile"] == SAL
     assert coords.provenance["profile_inherited"] == ISO_2019
     assert coords.provenance["overrides"] == {}
+
+
+# --- A project's settings file --------------------------------------------------------------------
+
+
+def test_import_settings_take_the_project_layer_below_an_explicit_keyword():
+    project_pair = ("iso-12913-3-2019@1", {"import": {"on_scale_violation": "exclude"}})
+    resolved = resolve_import_settings(project=project_pair)
+    assert resolved.profile.model_dump() == ISO_2019
+    assert resolved.settings.on_scale_violation == "exclude"
+    explicit = resolve_import_settings(project=project_pair, on_scale_violation="error")
+    assert explicit.settings.on_scale_violation == "error"
 
 
 # --- Re-running with the recorded settings --------------------------------------------------------

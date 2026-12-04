@@ -72,6 +72,16 @@ def test_save_settings_validates_a_touched_section(tmp_path):
         save_settings(path, extends="nope", overrides={})
 
 
+@pytest.mark.usefixtures("windows_newlines")
+def test_save_settings_writes_lf_line_ends(tmp_path):
+    path = tmp_path / "saved.toml"
+    save_settings(path, extends="sal-2026", overrides={"projection.formulation": "aletta2024"})
+    data = path.read_bytes()
+    assert b"\r" not in data
+    assert b'extends = "sal-2026@1"\n' in data
+    assert b'formulation = "aletta2024"\n' in data
+
+
 def test_save_settings_overwrites(tmp_path):
     path = tmp_path / "saved.toml"
     save_settings(path, extends="sal-2026", overrides={"projection.formulation": "aletta2024"})

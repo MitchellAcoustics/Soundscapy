@@ -13,7 +13,8 @@ from hypothesis import strategies as st
 
 import soundscapy
 from soundscapy import _data
-from soundscapy._model import Citation, FrozenModel, from_toml, to_toml
+from soundscapy._frames import CategoryColumn, DatetimeColumn, PlainColumn
+from soundscapy._model import Citation, FrozenModel, dump_json, from_toml, to_toml
 from soundscapy.distribution.coordinates import OriginSegment
 from soundscapy.instrument import Scale, circumplex
 from soundscapy.instrument.angles import AngleSelection, AngleSet, AngleSetRef, LanguageAngles
@@ -21,6 +22,7 @@ from soundscapy.instrument.circumplex import Attribute, Axis, Circumplex, Transl
 from soundscapy.profiles import ProfileHeader, ProfileRef
 from soundscapy.projection.project import ProjectionSettings
 from soundscapy.provenance import hash_file, hash_json
+from soundscapy.survey.context import ContextJoinSettings
 from soundscapy.survey.mapping import (
     Coding,
     FlagSpec,
@@ -33,6 +35,17 @@ from soundscapy.survey.mapping import (
 )
 from soundscapy.survey.quality import QualitySettings
 from soundscapy.survey.read import ImportSettings, ReadOptions, SourceRef
+from soundscapy.workspace._records import (
+    ContextTableRecord,
+    CoordinatesRecord,
+    DatasetEntry,
+    DatasetRecord,
+    Manifest,
+    ProjectFile,
+    RegisteredFile,
+    RunEntry,
+    RunSidecar,
+)
 from tests._helpers import quality_settings
 
 _CITATION = Citation(
@@ -111,6 +124,24 @@ def _circumplex() -> Circumplex:
     )
 
 
+_ORIGIN = OriginSegment(
+    kind="survey",
+    dataset="subset-v1.0.csv",
+    n=1552,
+    input_hash="h1-sha256:" + "a" * 64,
+    mapping_hash="h1-sha256:" + "b" * 64,
+    effective_scale=_SCALE,
+    angle_sets=("equal",),
+    settings_hash="h1-sha256:" + "c" * 64,
+)
+_COORDINATES_RECORD = CoordinatesRecord(
+    circumplex=_circumplex(),
+    origin=(_ORIGIN, _ORIGIN.model_copy(update={"dataset": "second.csv", "n": 3})),
+    labels=("ssp_response_id", "ssp_included", "Ünïcode id"),
+    axes=("ssp_X", "ssp_Y"),
+)
+
+
 MODELS: list[FrozenModel] = [
     _CITATION,
     _SCALE,
@@ -176,15 +207,74 @@ MODELS: list[FrozenModel] = [
     ),
     ProfileRef(id="sal-2026", version="1", hash="h1-sha256:" + "d" * 64),
     ProjectionSettings(formulation="iso2019", angles=AngleSelection()),
-    OriginSegment(
-        kind="survey",
-        dataset="subset-v1.0.csv",
-        n=1552,
-        input_hash="h1-sha256:" + "a" * 64,
-        mapping_hash="h1-sha256:" + "b" * 64,
-        effective_scale=_SCALE,
-        angle_sets=("equal",),
-        settings_hash="h1-sha256:" + "c" * 64,
+    _ORIGIN,
+    PlainColumn(name="Ünïcode column", kind="Int64"),
+    CategoryColumn(name="level", kind="category", categories=("low", "mid", "high"), ordered=True),
+    DatetimeColumn(name="start", kind="datetime64", unit="ms", zone="Europe/London"),
+    _COORDINATES_RECORD,
+    ContextJoinSettings(level="session"),
+    RunSidecar(
+        format=1,
+        kind="coordinates",
+        operation="project",
+        name="isd-project",
+        settings=dump_json(ProjectionSettings(formulation="iso2019")),
+        provenance={
+            "operation": "project",
+            "data_refs": [{"kind": "circumplex", "name": "custom", "version": "2"}],
+            "read": {"format": "csv", "delimiter": ","},
+            "n": 3,
+            "share": 0.5,
+            "skipped": True,
+        },
+        notes=("Ünïcode note", "a second note"),
+        columns=(
+            PlainColumn(name="ssp_response_id", kind="text"),
+            CategoryColumn(name="level", kind="category", categories=("b", "a"), ordered=False),
+            DatetimeColumn(name="start", kind="datetime64", unit="us", zone=""),
+        ),
+        frame_hash="h1-sha256:" + "e" * 64,
+        coordinates=_COORDINATES_RECORD,
+    ),
+    ProjectFile(format=1, created_utc="2026-11-28T09:30:00Z", soundscapy_version="0.9.0.dev1"),
+    DatasetEntry(raw_hash="h1-sha256:" + "f" * 64, context={"location": "h1-sha256:" + "0" * 64}),
+    ContextTableRecord(suffix=".tsv", hash="h1-sha256:" + "c" * 64),
+    DatasetRecord(
+        source="Ünïcode export.txt",
+        raw_hash="h1-sha256:" + "d" * 64,
+        read_options=ReadOptions(format="csv", encoding="cp1252", delimiter=";"),
+        n_rows=1552,
+        context={
+            "location": ContextTableRecord(suffix=".csv", hash="h1-sha256:" + "e" * 64),
+            "session": ContextTableRecord(suffix=".tsv", hash="h1-sha256:" + "f" * 64),
+        },
+    ),
+    RunEntry(frame_hash="h1-sha256:" + "1" * 64, sidecar_hash="h1-sha256:" + "c" * 64),
+    RegisteredFile(name="indoor-test", version="1", hash="h1-sha256:" + "2" * 64),
+    Manifest(
+        revision=12,
+        datasets={
+            "isd": DatasetEntry(
+                raw_hash="h1-sha256:" + "3" * 64,
+                context={"location": "h1-sha256:" + "4" * 64, "session": "h1-sha256:" + "5" * 64},
+            ),
+            "ISD.v2_b": DatasetEntry(raw_hash="h1-sha256:" + "6" * 64, context={}),
+        },
+        runs={
+            "isd-status": RunEntry(
+                frame_hash="h1-sha256:" + "7" * 64, sidecar_hash="h1-sha256:" + "d" * 64
+            ),
+            "isd-project": RunEntry(
+                frame_hash="h1-sha256:" + "8" * 64, sidecar_hash="h1-sha256:" + "e" * 64
+            ),
+        },
+        angle_sets=(
+            RegisteredFile(name="satp-local", version="1.5", hash="h1-sha256:" + "9" * 64),
+        ),
+        circumplexes=(
+            RegisteredFile(name="indoor-test", version="1", hash="h1-sha256:" + "a" * 64),
+            RegisteredFile(name="indoor-test", version="2", hash="h1-sha256:" + "b" * 64),
+        ),
     ),
 ]
 

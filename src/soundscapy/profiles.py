@@ -2,10 +2,10 @@
 
 A profile is a versioned, hash-pinned data file, ``_data/profiles/<id>/<version>.toml``,
 holding one section of defaults per operation. Every operation resolves its settings
-through ``resolve_settings``: the base profile's section, then the section of a user
-settings file, then a passed settings model or mapping, then explicit keywords, merged and
-validated once. The result records which profile produced the numbers and every field that
-differs from it.
+through ``resolve_settings``: the base profile's section, then the section of a project's
+``settings.toml``, then the section of a user settings file, then a passed settings model or
+mapping, then explicit keywords, merged and validated once. The result records which
+profile produced the numbers and every field that differs from it.
 
 This module sits in the bottom layer beside ``_model`` and ``_data``; each operation
 validates its own section with its own model, so no operation module is imported here.
@@ -383,14 +383,22 @@ def _resolve_section(
     return resolved, base_dump, resolved_dump
 
 
-def _base_label(profile: str | _Unset, inherited: ProfileRef | None, extends: str | None) -> str:
+def _base_label(
+    profile: str | _Unset,
+    inherited: ProfileRef | None,
+    extends: str | None,
+    project_extends: str | None,
+) -> str:
     # An explicit settings file's extends ranks with an explicit profile (spec 11.4), so it
-    # beats the profile the input recorded.
+    # beats the profile the input recorded. A project's settings.toml extends is step 3 of
+    # spec 6.3.4, below the recorded profile, so it never replaces one.
     if profile is not _UNSET:
         return profile
     if extends is not None:
         return extends
-    return inherited.label if inherited is not None else DEFAULT_PROFILE
+    if inherited is not None:
+        return inherited.label
+    return project_extends if project_extends is not None else DEFAULT_PROFILE
 
 
 def resolve_settings(
@@ -401,14 +409,16 @@ def resolve_settings(
     settings: object | _Unset = _UNSET,
     profile: str | _Unset = _UNSET,
     inherited: Mapping[str, object] | ProfileRef | None = None,
+    project: tuple[str, Sections] | None = None,
 ) -> ResolvedSettings[M]:
     """Resolve one operation's settings by the one precedence rule (spec 6.3.4).
 
     The base profile is ``profile``, else the ``extends`` of a settings file passed as
     ``settings`` (an explicit file ranks with an explicit profile), else ``inherited``, else
-    ``sal-2026``. Then each field takes the first value set
-    in this order: a keyword, ``settings``, the file's section, the profile's section, the
-    model default; the layers merge table by table and the result validates once.
+    the ``extends`` of ``project``, else ``sal-2026``. Then each field takes the first value
+    set in this order: a keyword, ``settings``, the file's section, the project's section,
+    the profile's section, the model default; the layers merge table by table and the
+    result validates once.
 
     Parameters
     ----------
@@ -427,6 +437,12 @@ def resolve_settings(
         file's ``extends``, whose sections still apply.
     inherited : mapping or ProfileRef, optional
         The profile recorded in the input's provenance, ``{id, version, hash}``.
+    project : tuple of (str, dict), optional
+        A project's ``settings.toml`` as ``read_settings_file`` returns it: the profile it
+        extends and its sections. Its section is the lowest user layer, below the section of
+        a ``settings`` file. Its ``extends`` is the base only when ``profile``, a settings
+        file and ``inherited`` name none, and it is never recorded as
+        ``profile_inherited``.
 
     Returns
     -------
@@ -454,10 +470,21 @@ def resolve_settings(
         extends, file_sections = read_settings_file(settings)
         context = f"{context} with settings file {os.fspath(settings)}"
     previous = None if inherited is None else ProfileRef.from_record(inherited)
-    header, sections, digest = _load_profile(*_parse_ref(_base_label(profile, previous, extends)))
+    project_extends = None if project is None else project[0]
+    label = _base_label(profile, previous, extends, project_extends)
+    header, sections, digest = _load_profile(*_parse_ref(label))
     ref = ProfileRef(id=header.id, version=header.version, hash=digest)
 
-    layers: list[Mapping[str, Any]] = [file_sections.get(section, {})]
+    project_section = {} if project is None else project[1].get(section, {})
+    if project_section:
+        # Checked on its own first, so a bad value the user wrote in settings.toml is
+        # reported against that file, not against a settings= file or a keyword.
+        merge_settings(
+            model,
+            [sections.get(section, {}), project_section],
+            context=f"{section} settings in the project's settings.toml",
+        )
+    layers: list[Mapping[str, Any]] = [project_section, file_sections.get(section, {})]
     if settings is not _UNSET and extends is None:
         layers.append(settings_layer(settings, model=model, name="settings"))
     layers.append({key: value for key, value in keywords.items() if value is not _UNSET})

@@ -11,7 +11,7 @@ import codecs
 import copy
 import os
 from collections import Counter
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, NoReturn
@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, Final, Literal, NoReturn
 import numpy as np
 from pydantic import StrictStr, field_validator
 
-from soundscapy import _data
 from soundscapy._frames import (
     bool_mask,
     column_text,
@@ -39,7 +38,6 @@ from soundscapy._model import (
     validate,
 )
 from soundscapy.errors import (
-    CodingError,
     ColumnCollisionError,
     DuplicateResponseIdError,
     FileFormatError,
@@ -47,17 +45,18 @@ from soundscapy.errors import (
     MissingResponseIdError,
     ScaleViolationError,
     SettingsError,
-    SoundscapyError,
     _plural,
     _shown,
 )
+from soundscapy.instrument.lookup import find_circumplex
 from soundscapy.profiles import ResolvedSettings, resolve_settings
 from soundscapy.provenance import envelope, hash_file, hash_json
+from soundscapy.survey._ids import check_unique, join_id_parts, stripped_text
+from soundscapy.survey._quality_inputs import _age, _flag, _scale_violation_message
 from soundscapy.survey.mapping import (
     _ID_ROLES,
     _LANGUAGE_CODE,
     _NOT_LANGUAGE_CODE,
-    Coding,
     FlagSpecs,
     Groups,
     IdSpec,
@@ -75,6 +74,10 @@ if TYPE_CHECKING:
 
     import pandas as pd
     from numpy.typing import ArrayLike, NDArray
+
+    from soundscapy.instrument.circumplex import Circumplex
+    from soundscapy.instrument.lookup import Instruments, ProjectContext
+    from soundscapy.profiles import Sections
 
 __all__ = [
     "ImportSettings",
@@ -203,6 +206,13 @@ class Survey:
         The file read.
     provenance : dict
         The provenance envelope.
+    circumplex : Circumplex
+        The instrument the mapping names, as the survey was read under it; ``project()``
+        uses it without looking the name up again.
+    project_context : ProjectContext or None, optional
+        For a survey read inside a project, that project's settings file and registered
+        instruments at the moment of reading, which ``project()`` applies; ``None`` for a
+        survey read outside a project.
 
     Raises
     ------
@@ -220,6 +230,8 @@ class Survey:
     settings: ImportSettings
     source: SourceRef
     provenance: dict[str, object]
+    circumplex: Circumplex
+    project_context: ProjectContext | None = None
 
     def __post_init__(self) -> None:
         """Copy the arrays read-only and the provenance deeply; check array lengths."""
@@ -276,7 +288,8 @@ class Survey:
         Survey
             The chosen responses: every per-response array, score table, id column and the
             status restricted to them, and ``data`` with a fresh index. The mapping,
-            settings, source and provenance are unchanged; ``self`` is unchanged.
+            settings, source, provenance, circumplex and project context are unchanged;
+            ``self`` is unchanged.
 
         Raises
         ------
@@ -295,6 +308,8 @@ class Survey:
             settings=self.settings,
             source=self.source,
             provenance=self.provenance,
+            circumplex=self.circumplex,
+            project_context=self.project_context,
         )
 
 
@@ -426,6 +441,7 @@ def resolve_import_settings(
     on_scale_violation: Literal["error", "exclude"] | _Unset = _UNSET,
     settings: ImportSettings | Mapping[str, object] | str | os.PathLike[str] | _Unset = _UNSET,
     profile: str | _Unset = _UNSET,
+    project: tuple[str, Sections] | None = None,
 ) -> ResolvedSettings[ImportSettings]:
     """Resolve the import settings from the keywords ``read_survey()`` and the loaders take.
 
@@ -438,14 +454,19 @@ def resolve_import_settings(
     settings : ImportSettings, mapping, str or os.PathLike, optional
         Every import setting at once, or the path of a settings file.
     profile : str, optional
-        The base profile; left unset, the settings file's ``extends``, else ``sal-2026``.
+        The base profile; left unset, the settings file's ``extends``, else the
+        ``extends`` of ``project``, else ``sal-2026``.
+    project : tuple of (str, dict), optional
+        A project's ``settings.toml`` as ``read_settings_file()`` returns it: the profile
+        it extends and its sections. Its ``[import]`` section ranks just above the
+        profile's, below the settings file's section, ``settings`` and the keywords.
 
     Returns
     -------
     ResolvedSettings
         The ``[import]`` section resolved by the one rule of spec 6.3.4 (the profile's
-        section, the file's section, ``settings``, then the keywords, validated once), with
-        the profile record and the overrides.
+        section, the project's section, the file's section, ``settings``, then the
+        keywords, validated once), with the profile record and the overrides.
 
     Raises
     ------
@@ -461,7 +482,12 @@ def resolve_import_settings(
     if quality is not _UNSET:
         keywords["quality"] = settings_layer(quality, model=QualitySettings, name="quality")
     return resolve_settings(
-        ImportSettings, "import", keywords=keywords, settings=settings, profile=profile
+        ImportSettings,
+        "import",
+        keywords=keywords,
+        settings=settings,
+        profile=profile,
+        project=project,
     )
 
 
@@ -500,9 +526,16 @@ def _read_survey(
     read_options: ReadOptions,
     resolution: ResolvedSettings[ImportSettings],
     data_refs: Sequence[Mapping[str, str]] = (),
+    instruments: Instruments | None = None,
+    project_context: ProjectContext | None = None,
 ) -> Survey:
-    """Read a survey from a path with resolved inputs; ``data_refs`` follow the circumplex's."""
+    """Read a survey from a path with resolved inputs; ``data_refs`` follow the circumplex's.
+
+    The mapping's circumplex is looked up once, among ``instruments`` and then the shipped
+    ones, and stored on the survey with ``project_context``.
+    """
     import_settings = resolution.settings
+    circ, circ_hash = find_circumplex(mapping.instrument, mapping.instrument_version, instruments)
     path = Path(source)
     options = _resolve(read_options, path)
     table = read_text_table(path, encoding=options.encoding, delimiter=options.delimiter)
@@ -545,9 +578,9 @@ def _read_survey(
     source_ref = SourceRef(name=path.name, hash=hash_file(path), read_options=options)
     circumplex_ref = {
         "kind": "circumplex",
-        "name": mapping.instrument,
-        "version": mapping.instrument_version,
-        "hash": _data.pin(f"circumplexes/{mapping.instrument}/{mapping.instrument_version}.toml"),
+        "name": circ.name,
+        "version": circ.version,
+        "hash": circ_hash,
     }
     blank_ok = set(ids.response_key_blank_ok)
     provenance = envelope(
@@ -576,6 +609,8 @@ def _read_survey(
         settings=import_settings,
         source=source_ref,
         provenance=provenance,
+        circumplex=circ,
+        project_context=project_context,
     )
 
 
@@ -637,57 +672,6 @@ def _check_not_blank(
         raise MissingResponseIdError(msg, hint=hint)
 
 
-def stripped_text(frame: pd.DataFrame, name: str) -> NDArray[np.object_]:
-    """Read an id column as text, each cell stripped of surrounding whitespace.
-
-    Parameters
-    ----------
-    frame : pandas.DataFrame
-        The frame.
-    name : str
-        The column.
-
-    Returns
-    -------
-    numpy.ndarray of str
-        One stripped text per row, ``""`` for a null.
-    """
-    out = np.empty(len(frame), dtype=object)
-    out[:] = [text.strip() for text in column_text(frame, name).tolist()]
-    return out
-
-
-def join_id_parts(
-    parts: Mapping[str, NDArray[np.object_]], blank_ok: Collection[str]
-) -> tuple[NDArray[np.object_], NDArray[np.bool_]]:
-    """Join response-key parts into response ids, the way ``read_survey()`` builds them.
-
-    Parameters
-    ----------
-    parts : mapping of str to numpy.ndarray of str
-        Per key column, in key order, its stripped texts; every array has one entry per
-        row.
-    blank_ok : collection of str
-        The key columns that may be blank.
-
-    Returns
-    -------
-    ids : numpy.ndarray of str
-        Each row's parts joined with ``/``.
-    blank : numpy.ndarray of bool
-        Whether the row has a blank part in a column not in ``blank_ok``.
-    """
-    texts = [part.tolist() for part in parts.values()]
-    n_rows = len(texts[0]) if texts else 0
-    blank = np.zeros(n_rows, dtype=np.bool_)
-    for column, part in parts.items():
-        if column not in blank_ok:
-            blank |= np.array([not text for text in part.tolist()], dtype=np.bool_)
-    ids = np.empty(n_rows, dtype=object)
-    ids[:] = ["/".join(key) for key in zip(*texts, strict=True)]
-    return ids, blank
-
-
 def _response_ids(
     ids: IdSpec, stripped: Mapping[str, NDArray[np.object_]], rows: NDArray[np.int64]
 ) -> tuple[NDArray[np.object_], str, list[str]]:
@@ -741,43 +725,6 @@ def _check_no_slash(part: NDArray[np.object_], rows: NDArray[np.int64], column: 
         shown = _shown([f"{part[i]!r} at row {rows[i]}" for i in hits])
         msg = f"the response key column {column!r} holds '/', which joins the key parts: {shown}"
         raise MappingError(msg, hint="map a response column instead, or clean the key column")
-
-
-def check_unique(
-    values: Sequence[str],
-    rows: Sequence[int],
-    *,
-    error: type[SoundscapyError],
-    describe: Callable[[list[tuple[str, list[int]]]], str],
-    hint: str = "",
-) -> None:
-    """Raise when a response id repeats.
-
-    Parameters
-    ----------
-    values : sequence of str
-        The ids.
-    rows : sequence of int
-        Each id's row number, as the message should show it.
-    error : type[SoundscapyError]
-        The error raised.
-    describe : callable
-        Turns the repeats, ``(id, rows)`` pairs in first-occurrence order, into the
-        error message.
-    hint : str, optional
-        The error's hint.
-
-    Raises
-    ------
-    SoundscapyError
-        ``error``, if any id repeats.
-    """
-    where: dict[str, list[int]] = {}
-    for value, row in zip(values, rows, strict=True):
-        where.setdefault(value, []).append(row)
-    repeated = [(value, numbers) for value, numbers in where.items() if len(numbers) > 1]
-    if repeated:
-        raise error(describe(repeated), hint=hint)
 
 
 def _check_unique(values: NDArray[np.object_], rows: NDArray[np.int64]) -> None:
@@ -843,62 +790,6 @@ def _code_group(
     )
     outside = ~np.isnan(scores) & ~group.scale.contains(scores)
     return scores, outside
-
-
-def _scale_violation_message(
-    groups: Mapping[str, ItemGroup],
-    coded: Mapping[str, tuple[NDArray[np.float64], NDArray[np.bool_]]],
-    response_ids: NDArray[np.object_],
-) -> str:
-    """Return one message for every group with a violation, in coding order (spec 6.4.3)."""
-    segments = []
-    for name, (scores, outside) in coded.items():
-        if not outside.any():
-            continue
-        group = groups[name]
-        entries = []
-        for j, (key, column) in enumerate(group.columns):
-            hit = outside[:, j]
-            if not hit.any():
-                continue
-            counts = Counter(scores[hit, j].tolist())
-            listed = ", ".join(f"{value:g} x{counts[value]}" for value in sorted(counts))
-            ids = _shown(response_ids[hit].tolist())
-            entries.append(f"{column!r} ({key}): {listed} (responses {ids})")
-        scale = group.scale
-        segments.append(f"{name} ({scale.minimum:g}..{scale.maximum:g}): " + "; ".join(entries))
-    return "coded values outside their scales: " + " | ".join(segments)
-
-
-def _age(
-    frame: pd.DataFrame, mapping: SurveyMapping, response_ids: NDArray[np.object_]
-) -> NDArray[np.float64] | None:
-    """Code the age column as numbers, NaN where missing; ``None`` when unmapped."""
-    if not mapping.age:
-        return None
-    cells = column_text(frame, mapping.age)[:, np.newaxis]
-    try:
-        coded = apply_coding(
-            cells,
-            Coding(),
-            mapping.groups.attributes.scale,  # unused: nothing is reversed
-            item_keys=(mapping.age,),
-            response_ids=response_ids,
-        )
-    except CodingError as err:
-        listed = err.failures[mapping.age]
-        msg = f"the age column {mapping.age!r} holds texts that are not numbers: {listed}"
-        hint = "map age to a column of numbers, or leave age unmapped"
-        raise CodingError(msg, hint=hint, failures=err.failures) from err
-    return coded[:, 0]
-
-
-def _flag(frame: pd.DataFrame, mapping: SurveyMapping, name: str) -> NDArray[np.bool_] | None:
-    """Whether each response's flag cell, stripped, is a true value; ``None`` when unmapped."""
-    spec = getattr(mapping.flags, name)
-    if not spec.column:
-        return None
-    return np.isin(stripped_text(frame, spec.column), list(spec.true_values))
 
 
 def _nonzero_counts(counts: Mapping[str, int], kind: str, codes: type[enum.StrEnum]) -> list[str]:

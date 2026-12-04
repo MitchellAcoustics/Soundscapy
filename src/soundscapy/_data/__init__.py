@@ -13,8 +13,8 @@ import importlib.resources.abc
 import tomllib
 from typing import TYPE_CHECKING, Any, Final
 
-from soundscapy.errors import DataIntegrityError, DataReferenceError
-from soundscapy.provenance import hash_bytes
+from soundscapy.errors import DataReferenceError
+from soundscapy.provenance import check_digest, hash_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -166,10 +166,7 @@ def read_bytes(relpath: str) -> bytes:
     """
     expected = pin(relpath)
     data = _raw_bytes(relpath)
-    actual = hash_bytes(data)
-    if actual != expected:
-        msg = f"data file {relpath!r} has hash {actual}, expected {expected}"
-        raise DataIntegrityError(msg)
+    check_digest(hash_bytes(data), expected, what=f"data file {relpath!r}")
     return data
 
 

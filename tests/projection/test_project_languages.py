@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+import pickle
+
 import numpy as np
 import pytest
 
@@ -19,9 +23,10 @@ from soundscapy.errors import (
 )
 from soundscapy.instrument import AngleSet, AngleSetRef, angle_set, read_angle_set
 from soundscapy.instrument.angles import AngleSelection
+from soundscapy.instrument.lookup import Instruments, ProjectContext
 from soundscapy.projection.formulas import project_scores
 from soundscapy.projection.project import ProjectionSettings, project
-from soundscapy.provenance import hash_json
+from soundscapy.provenance import hash_file, hash_json
 from soundscapy.survey.mapping import SurveyMapping
 from soundscapy.survey.read import read_survey
 from tests._helpers import (
@@ -34,6 +39,7 @@ from tests._helpers import (
 )
 
 SYNTHETIC = read_angle_set(SYNTHETIC_TIERS / "1.toml")
+SYNTHETIC_FILE_HASH = hash_file(SYNTHETIC_TIERS / "1.toml")
 LABEL = SYNTHETIC.label
 SATP = angle_set("satp", "1.5")
 NOMINAL = np.arange(0.0, 360.0, 45.0)
@@ -188,6 +194,7 @@ def test_high_and_medium_rows_project_with_the_set_angles(synthetic_survey):
             on_low_confidence="exclude",
         )
     assert len(record) == 1
+    assert record[0].filename == __file__  # the warning points at the caller's line
     message = str(record[0].message)
     assert f"qab (Medium in {LABEL}): 1 response" in message
     assert "medium_confidence_language" in message
@@ -360,6 +367,95 @@ def test_angle_sets_rejects_a_repeated_label(hand_survey):
 def test_a_named_set_that_is_not_passed_is_looked_up_among_the_shipped(hand_survey):
     with pytest.raises(DataReferenceError, match="synthetic-tiers"):
         project(hand_survey, angles=LABEL)
+
+
+# --- a project context: the project's settings and registered sets --------------------------------
+
+
+def _in_project(survey, sections):
+    """The survey as a project would hand it out: the synthetic set registered."""
+    context = ProjectContext(
+        settings=("sal-2026@1", sections),
+        instruments=Instruments(angle_sets=[(SYNTHETIC, SYNTHETIC_FILE_HASH)]),
+    )
+    return dataclasses.replace(survey, project_context=context)
+
+
+def test_a_project_context_applies_its_settings_and_its_registered_sets(synthetic_survey):
+    survey = _in_project(synthetic_survey, {"projection": {"angles": {"on_uncovered": "exclude"}}})
+    with medium_warning():
+        coords = project(survey, angles=LABEL, on_low_confidence="exclude")
+    reasons = coords.labels[COL_REASONS]
+    assert reasons[QAD + QAE].tolist() == ["uncovered_language"] * 3
+    assert reasons[QAC].tolist() == ["low_confidence_language"] * 3
+    assert coords.provenance["overrides"] == {
+        "projection.angles.default": LABEL,
+        "projection.angles.on_uncovered": "exclude",
+        "projection.angles.on_low_confidence": "exclude",
+    }
+    (set_ref,) = [ref for ref in _data_refs(coords) if ref["kind"] == "angle_set"]
+    # A registered set is recorded by its file's hash, without its table.
+    assert set_ref == {
+        "kind": "angle_set",
+        "name": "synthetic-tiers",
+        "version": "1",
+        "hash": SYNTHETIC_FILE_HASH,
+    }
+    everyone = np.ones(survey.n(), dtype=bool)
+    assert survey.select(everyone).project_context is survey.project_context
+
+
+def test_without_a_project_context_neither_the_settings_nor_the_sets_apply(synthetic_survey):
+    survey = _in_project(synthetic_survey, {"projection": {"angles": {"on_uncovered": "exclude"}}})
+    outside = dataclasses.replace(survey, project_context=None)
+    with pytest.raises(DataReferenceError, match="synthetic-tiers"):
+        project(outside, angles=LABEL, on_low_confidence="exclude")
+    with pytest.raises(UncoveredLanguageError):
+        project(outside, angles=LABEL, angle_sets=[SYNTHETIC], on_low_confidence="exclude")
+
+
+def test_a_passed_set_beats_a_registered_set_of_the_same_label(synthetic_survey):
+    survey = _in_project(synthetic_survey, {})
+    passed = _user_set(citation={"notes": "passed, not registered"})
+    with medium_warning():
+        coords = project(
+            survey,
+            angles=LABEL,
+            angle_sets=[passed],
+            on_uncovered="exclude",
+            on_low_confidence="exclude",
+        )
+    (set_ref,) = [ref for ref in _data_refs(coords) if ref["kind"] == "angle_set"]
+    assert set_ref["hash"] == hash_json(passed)
+    assert set_ref["content"] == passed.model_dump(mode="json", by_alias=True)
+
+
+@pytest.mark.parametrize(
+    "duplicate",
+    [
+        lambda value: pickle.loads(pickle.dumps(value)),  # noqa: S301  # bytes made by this test
+        copy.deepcopy,
+    ],
+    ids=["pickle", "deepcopy"],
+)
+def test_a_survey_in_a_project_projects_the_same_after_pickling_or_deep_copying(
+    synthetic_survey, duplicate
+):
+    # A project's surveys are handed to worker processes, which receive a pickled copy.
+    survey = _in_project(synthetic_survey, {"projection": {"angles": {"on_uncovered": "exclude"}}})
+    copied = duplicate(survey)
+    with medium_warning():
+        original = project(survey, angles=LABEL, on_low_confidence="exclude")
+    with medium_warning():
+        again = project(copied, angles=LABEL, on_low_confidence="exclude")
+    np.testing.assert_array_equal(again.xy, original.xy)  # exact: the same inputs and settings
+    assert again.labels.keys() == original.labels.keys()
+    for column, values in original.labels.items():
+        np.testing.assert_array_equal(again.labels[column], values)
+    assert again.origin == original.origin
+    assert again.settings == original.settings
+    stamp = {"created_utc": None}
+    assert {**again.provenance, **stamp} == {**original.provenance, **stamp}
 
 
 # --- shipped sets on real surveys ---------------------------------------------------------------

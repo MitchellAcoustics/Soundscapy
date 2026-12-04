@@ -20,6 +20,7 @@ from soundscapy.errors import (
     DataIntegrityError,
     DataReferenceError,
     MappingError,
+    ProjectFormatError,
     SettingsError,
     SoundscapyError,
 )
@@ -232,7 +233,12 @@ def parse_toml(
 
 
 def validate(
-    cls: type[M], data: object, *, error: type[SoundscapyError] = SettingsError, context: str = ""
+    cls: type[M],
+    data: object,
+    *,
+    error: type[SoundscapyError] = SettingsError,
+    context: str = "",
+    validation_context: Mapping[str, object] | None = None,
 ) -> M:
     """Validate data into a model, raising a soundscapy error on failure.
 
@@ -246,6 +252,9 @@ def validate(
         The error raised when validation fails.
     context : str, optional
         What is validated; it starts the message as ``"<context>: "``.
+    validation_context : mapping, optional
+        Passed to pydantic as the validation context, which the model's validators read;
+        a ``SurveyMapping`` finds a project's registered instruments there.
 
     Returns
     -------
@@ -256,12 +265,13 @@ def validate(
     ------
     SoundscapyError
         ``error``, if validation fails; the message keeps pydantic's field paths.
-    DataIntegrityError, DataReferenceError, MappingError
+    DataIntegrityError, DataReferenceError, MappingError, ProjectFormatError
         Unchanged, when a validator raised one (for example while loading the
-        instrument a mapping names); pydantic would otherwise wrap it.
+        instrument a mapping names, whose registered file may have changed or be
+        missing); pydantic would otherwise wrap it.
     """
     try:
-        return cls.model_validate(data)
+        return cls.model_validate(data, context=validation_context)
     except ValidationError as err:
         failure = err
     # Outside the except block, so the original keeps its own cause and context.
@@ -272,8 +282,10 @@ def validate(
 
 
 # Errors a validator can raise that are not about the validated data's shape: they reach
-# the caller as raised, not as a field error of the model.
-_PASSTHROUGH: Final = (DataIntegrityError, DataReferenceError, MappingError)
+# the caller as raised, not as a field error of the model. A mapping validated in a project
+# reads the registered circumplex it names, which may have changed or gone missing
+# (DataIntegrityError, ProjectFormatError).
+_PASSTHROUGH: Final = (DataIntegrityError, DataReferenceError, MappingError, ProjectFormatError)
 
 
 def _passthrough_error(err: ValidationError) -> SoundscapyError | None:
